@@ -41,7 +41,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn clamped_opacity(&self) -> f32 {
-        self.window_opacity.clamp(0.35, 1.0)
+        self.window_opacity.clamp(0.15, 1.0)
     }
 
     /// Returns the user-configured API key, falling back to `OPENAI_API_KEY` from environment.

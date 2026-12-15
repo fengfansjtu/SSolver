@@ -543,6 +543,29 @@ async fn hide_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let cur_w = win
+        .inner_size()
+        .map(|s| (s.width as f64 / scale).max(440.0))
+        .unwrap_or(520.0);
+    let max_h = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| ((m.size().height as f64 / scale) * 0.80).min(820.0))
+        .unwrap_or(760.0)
+        .max(240.0);
+    let target_h = height.clamp(150.0, max_h);
+    win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(cur_w, target_h)))
+        .map_err(|e| format!("调整窗口高度失败: {e}"))?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_config = load_config();
@@ -573,7 +596,8 @@ pub fn run() {
             test_api_connection,
             hide_window,
             set_always_on_top,
-            set_window_opacity
+            set_window_opacity,
+            set_window_height
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

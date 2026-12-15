@@ -36,6 +36,15 @@ const STATUS_LABELS: Record<SolveState, string> = {
   error: "出错",
 };
 
+function applyOpacityCss(alpha: number) {
+  const a = Math.min(1, Math.max(0.15, Number.isFinite(alpha) ? alpha : 0.85));
+  const style = document.documentElement.style;
+  style.setProperty("--bg-alpha", a.toFixed(2));
+  style.setProperty("--elevated-alpha", Math.min(1, a + 0.06).toFixed(2));
+  style.setProperty("--card-alpha", Math.min(1, a + 0.04).toFixed(2));
+  style.setProperty("--code-alpha", Math.min(1, a + 0.08).toFixed(2));
+}
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [draftConfig, setDraftConfig] = useState<AppConfig>(DEFAULT_CONFIG);
@@ -53,6 +62,13 @@ export default function App() {
   const activeReqIdRef = useRef<number>(0);
   const lastSeqRef = useRef<number>(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const bannerAreaRef = useRef<HTMLDivElement | null>(null);
+  const shotStripRef = useRef<HTMLDivElement | null>(null);
+  const contentInnerRef = useRef<HTMLDivElement | null>(null);
+  const lastSentHeightRef = useRef<number>(0);
+  const resizeTimerRef = useRef<number | null>(null);
+  const opacityTimerRef = useRef<number | null>(null);
   const stickToBottomRef = useRef(true);
 
   useEffect(() => {
@@ -143,11 +159,67 @@ export default function App() {
     const activeOpacity = showSettings
       ? draftConfig.window_opacity
       : config.window_opacity;
-    document.documentElement.style.setProperty(
-      "--overlay-opacity",
-      String(Math.min(1, Math.max(0.35, activeOpacity ?? 0.85))),
-    );
+    applyOpacityCss(activeOpacity);
   }, [config.window_opacity, draftConfig.window_opacity, showSettings]);
+
+  const scheduleAutoResize = useMemo(() => {
+    return () => {
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+      }
+      resizeTimerRef.current = window.setTimeout(() => {
+        resizeTimerRef.current = null;
+        window.requestAnimationFrame(() => {
+          const headerH = headerRef.current?.offsetHeight ?? 44;
+          const bannerH = bannerAreaRef.current?.offsetHeight ?? 0;
+          const shotStripH = shotStripRef.current?.offsetHeight ?? 0;
+          const contentH = contentInnerRef.current?.scrollHeight ?? 160;
+          const desired = Math.ceil(headerH + bannerH + shotStripH + contentH + 28);
+          if (Math.abs(desired - lastSentHeightRef.current) >= 6) {
+            lastSentHeightRef.current = desired;
+            void invoke("set_window_height", { height: desired });
+          }
+        });
+      }, 50);
+    };
+  }, []);
+
+  useEffect(() => {
+    const inner = contentInnerRef.current;
+    if (!inner) return;
+    const observer = new ResizeObserver(() => {
+      scheduleAutoResize();
+    });
+    observer.observe(inner);
+    scheduleAutoResize();
+    return () => {
+      observer.disconnect();
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
+    };
+  }, [scheduleAutoResize]);
+
+  useEffect(() => {
+    scheduleAutoResize();
+  }, [
+    scheduleAutoResize,
+    showSettings,
+    answerText,
+    screenshots.length,
+    errorMsg,
+    solveState,
+    sessionInfo,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (opacityTimerRef.current !== null) {
+        window.clearTimeout(opacityTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -213,13 +285,26 @@ export default function App() {
   };
 
   const handleOpacityInput = (val: number) => {
+    applyOpacityCss(val);
     setConfig((prev) => ({ ...prev, window_opacity: val }));
     setDraftConfig((prev) => ({ ...prev, window_opacity: val }));
+    if (opacityTimerRef.current !== null) {
+      window.clearTimeout(opacityTimerRef.current);
+    }
+    opacityTimerRef.current = window.setTimeout(() => {
+      opacityTimerRef.current = null;
+      void handleOpacityCommit(val);
+    }, 250);
   };
 
   const handleOpacityCommit = async (val: number) => {
+    if (opacityTimerRef.current !== null) {
+      window.clearTimeout(opacityTimerRef.current);
+      opacityTimerRef.current = null;
+    }
     try {
       const clamped = await invoke<number>("set_window_opacity", { opacity: val });
+      applyOpacityCss(clamped);
       setConfig((prev) => ({ ...prev, window_opacity: clamped }));
       setDraftConfig((prev) => ({ ...prev, window_opacity: clamped }));
     } catch (err) {
@@ -271,18 +356,24 @@ export default function App() {
 
   const isBusy = solveState === "capturing" || solveState === "streaming";
 
+  const activeOpacity = showSettings
+    ? draftConfig.window_opacity
+    : config.window_opacity;
+
   return (
     <div className="app-shell">
-      {/* Draggable Titlebar */}
-      <header className="titlebar" data-tauri-drag-region>
+      {/* Draggable Titlebar: ONLY .titlebar-left carries data-tauri-drag-region so controls stay interactive */}
+      <header className="titlebar" ref={headerRef}>
         <div className="titlebar-left" data-tauri-drag-region>
-          <span className={`status-dot ${solveState}`} />
+          <span className={`status-dot ${solveState}`} data-tauri-drag-region />
           <span className="brand" data-tauri-drag-region>
             ScreenSolver
           </span>
-          <span className="status-text" data-tauri-drag-region>
-            {STATUS_LABELS[solveState]}
-          </span>
+          {solveState !== "idle" && (
+            <span className="status-text" data-tauri-drag-region>
+              {STATUS_LABELS[solveState]}
+            </span>
+          )}
         </div>
 
         <div className="titlebar-actions">
@@ -320,22 +411,28 @@ export default function App() {
             +追加
           </button>
 
-          <input
-            type="range"
-            className="opacity-slider"
-            min={0.35}
-            max={1}
-            step={0.05}
-            value={config.window_opacity}
-            onChange={(e) => handleOpacityInput(Number(e.target.value))}
-            onMouseUp={(e) =>
-              void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
-            }
-            onTouchEnd={(e) =>
-              void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
-            }
-            title={`浮窗透明度 ${Math.round(config.window_opacity * 100)}%`}
-          />
+          <div className="opacity-control" title={`浮窗透明度 ${Math.round(activeOpacity * 100)}%`}>
+            <input
+              type="range"
+              className="opacity-slider"
+              min={0.15}
+              max={1}
+              step={0.01}
+              value={activeOpacity}
+              onInput={(e) => handleOpacityInput(Number((e.target as HTMLInputElement).value))}
+              onChange={(e) => handleOpacityInput(Number(e.target.value))}
+              onPointerUp={(e) =>
+                void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
+              }
+              onMouseUp={(e) =>
+                void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
+              }
+              onTouchEnd={(e) =>
+                void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
+              }
+            />
+            <span className="opacity-label">{Math.round(activeOpacity * 100)}%</span>
+          </div>
 
           <button
             type="button"
@@ -370,36 +467,38 @@ export default function App() {
         </div>
       </header>
 
-      {/* Environment / Hotkey Warning */}
-      {sessionInfo && sessionInfo.hotkey_warnings.length > 0 && !showSettings && (
-        <div className="banner banner-warning">
-          <span>{sessionInfo.hotkey_warnings[0]}</span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              setDraftConfig(config);
-              setShowSettings(true);
-            }}
-          >
-            查看详情
-          </button>
-        </div>
-      )}
+      <div ref={bannerAreaRef}>
+        {/* Environment / Hotkey Warning */}
+        {sessionInfo && sessionInfo.hotkey_warnings.length > 0 && !showSettings && (
+          <div className="banner banner-warning">
+            <span>{sessionInfo.hotkey_warnings[0]}</span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setDraftConfig(config);
+                setShowSettings(true);
+              }}
+            >
+              查看详情
+            </button>
+          </div>
+        )}
 
-      {/* Error Banner */}
-      {errorMsg && (
-        <div className="banner banner-error">
-          <span>{errorMsg}</span>
-          <button type="button" className="btn" onClick={() => setErrorMsg(null)}>
-            关闭
-          </button>
-        </div>
-      )}
+        {/* Error Banner */}
+        {errorMsg && (
+          <div className="banner banner-error">
+            <span>{errorMsg}</span>
+            <button type="button" className="btn" onClick={() => setErrorMsg(null)}>
+              关闭
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Screenshot Queue Strip */}
       {screenshots.length > 0 && !showSettings && (
-        <div className="shot-strip">
+        <div className="shot-strip" ref={shotStripRef}>
           <div className="shot-thumbs">
             {screenshots.map((shot, idx) => (
               <div className="shot-chip" key={`${shot.monitor_label}-${idx}`}>
@@ -452,6 +551,7 @@ export default function App() {
         ref={scrollContainerRef}
         onScroll={handleScroll}
       >
+        <div className="main-content-inner" ref={contentInnerRef}>
         {showSettings ? (
           <div className="settings-panel">
             <h2>模型与快捷键设置</h2>
@@ -589,16 +689,20 @@ export default function App() {
                 </label>
                 <input
                   type="range"
-                  min={0.35}
+                  min={0.15}
                   max={1}
-                  step={0.05}
+                  step={0.01}
                   value={draftConfig.window_opacity}
-                  onChange={(e) =>
-                    setDraftConfig({
-                      ...draftConfig,
-                      window_opacity: Number(e.target.value),
-                    })
-                  }
+                  onInput={(e) => {
+                    const v = Number((e.target as HTMLInputElement).value);
+                    applyOpacityCss(v);
+                    setDraftConfig({ ...draftConfig, window_opacity: v });
+                  }}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    applyOpacityCss(v);
+                    setDraftConfig({ ...draftConfig, window_opacity: v });
+                  }}
                 />
               </div>
               <div className="form-group">
@@ -735,6 +839,7 @@ export default function App() {
             )}
           </div>
         )}
+        </div>
       </main>
     </div>
   );
