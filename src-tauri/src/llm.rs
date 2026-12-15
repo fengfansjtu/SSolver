@@ -2,6 +2,7 @@ use crate::capture::CapturedImage;
 use crate::config::AppConfig;
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,6 +29,14 @@ pub enum SseEvent {
 pub enum DeltaKind {
     Content,
     Reasoning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationTurn {
+    /// None for the automatic screenshot-solve turn; Some(...) for manual text or follow-up.
+    pub user_text: Option<String>,
+    pub answer: String,
+    pub reasoning: String,
 }
 
 impl DeltaKind {
@@ -79,8 +88,8 @@ pub fn build_system_prompt(language: &str, extra_instruction: &str) -> String {
     };
 
     let mut prompt = format!(
-        "你是一位精通算法竞赛与计算机笔试/面试题的助教。用户会给你发来一张或多张屏幕截图（可能是同一道长题目的分段截屏）。\n\
-请自动定位并忽略浏览器标签栏、桌面背景、侧边栏或无关窗口，只聚焦截图中的题目内容。\n\n\
+        "你是一位精通算法竞赛与计算机笔试/面试题的助教。用户会给你发来题目屏幕截图（可能是同一道长题目的多张分段截屏）或直接输入题目文字，也可能在已有解答基础上继续追问。\n\
+请自动定位并忽略浏览器标签栏、桌面背景、侧边栏或无关窗口，只聚焦题目本身及用户的具体要求。\n\n\
 请先判断题目类型，并严格按对应格式以简洁、准确的 Markdown 输出：\n\n\
 【情况 A：如果是编程 / 算法实现题】\n\
 （若为 LeetCode 类核心代码模式，请保留对应函数/类签名；若为 ACM/OI 完整输入输出模式，请给出包含 main 函数与快速 I/O 的完整程序）\n\
@@ -242,9 +251,168 @@ fn finish_reason_note(reason: &str) -> Option<&'static str> {
     }
 }
 
+fn screenshot_intro(language: &str, count: usize, extra_text: Option<&str>) -> String {
+    // Must not presuppose a programming problem: the system prompt has a separate format for
+    // multiple-choice / fill-in questions, and "write code" here would contradict it.
+    let task = format!(
+        "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {language} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。"
+    );
+    let mut intro = if count <= 1 {
+        task
+    } else {
+        format!("以下 {count} 张按顺序截取的屏幕图片是同一道题目的不同部分，请综合识别。{task}")
+    };
+    if let Some(extra) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
+        intro.push_str("\n\n用户补充要求：\n");
+        intro.push_str(extra);
+    }
+    intro
+}
+
+fn build_multimodal_content(
+    screenshots: &[CapturedImage],
+    language: &str,
+    extra_text: Option<&str>,
+) -> Value {
+    let mut parts = Vec::with_capacity(screenshots.len() + 1);
+    parts.push(json!({
+        "type": "text",
+        "text": screenshot_intro(language, screenshots.len(), extra_text)
+    }));
+    for shot in screenshots {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": shot.data_url,
+                "detail": "high"
+            }
+        }));
+    }
+    Value::Array(parts)
+}
+
+fn push_user_message(messages: &mut Vec<Value>, content: Value) {
+    if let Some(last) = messages.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some("user") {
+            let extra = match content {
+                Value::String(s) => s,
+                other => other.to_string(),
+            };
+            if let Some(prev) = last.get_mut("content") {
+                match prev {
+                    Value::String(s) => {
+                        if !extra.is_empty() {
+                            if !s.is_empty() {
+                                s.push_str("\n\n");
+                            }
+                            s.push_str(&extra);
+                        }
+                    }
+                    Value::Array(parts) => {
+                        if !extra.is_empty() {
+                            parts.push(json!({ "type": "text", "text": extra }));
+                        }
+                    }
+                    _ => *prev = Value::String(extra),
+                }
+            }
+            return;
+        }
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": content
+    }));
+}
+
+pub fn build_messages(
+    cfg: &AppConfig,
+    screenshots: &[CapturedImage],
+    prior_turns: &[ConversationTurn],
+    user_text: Option<&str>,
+) -> Result<Vec<Value>> {
+    let clean_text = user_text.map(str::trim).filter(|s| !s.is_empty());
+    if screenshots.is_empty() && prior_turns.is_empty() && clean_text.is_none() {
+        return Err(anyhow!("没有可用的题目截图或文字内容"));
+    }
+
+    let mut messages = vec![json!({
+        "role": "system",
+        "content": build_system_prompt(&cfg.language, &cfg.extra_instruction)
+    })];
+
+    if prior_turns.is_empty() {
+        if !screenshots.is_empty() {
+            let content = build_multimodal_content(screenshots, &cfg.language, clean_text);
+            push_user_message(&mut messages, content);
+        } else if let Some(text) = clean_text {
+            let prompt = format!(
+                "请解答以下题目，判断题型并按对应格式作答（若为编程题，请使用 {} 给出完整参考代码）：\n\n{}",
+                cfg.language, text
+            );
+            push_user_message(&mut messages, Value::String(prompt));
+        }
+        return Ok(messages);
+    }
+
+    let first = &prior_turns[0];
+    if !screenshots.is_empty() {
+        let content =
+            build_multimodal_content(screenshots, &cfg.language, first.user_text.as_deref());
+        push_user_message(&mut messages, content);
+    } else if let Some(t) = first
+        .user_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let prompt = format!(
+            "请解答以下题目，判断题型并按对应格式作答（若为编程题，请使用 {} 给出完整参考代码）：\n\n{}",
+            cfg.language, t
+        );
+        push_user_message(&mut messages, Value::String(prompt));
+    }
+
+    if !first.answer.trim().is_empty() {
+        messages.push(json!({
+            "role": "assistant",
+            "content": first.answer
+        }));
+    }
+
+    for turn in &prior_turns[1..] {
+        if let Some(t) = turn
+            .user_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            push_user_message(&mut messages, Value::String(t.to_string()));
+        }
+        if !turn.answer.trim().is_empty() {
+            messages.push(json!({
+                "role": "assistant",
+                "content": turn.answer
+            }));
+        }
+    }
+
+    if let Some(text) = clean_text {
+        let followup = format!(
+            "请基于以上题目与对话上下文继续回答用户的追问（若涉及参考代码且用户未指定其他语言，请默认使用 {}）：\n\n{}",
+            cfg.language, text
+        );
+        push_user_message(&mut messages, Value::String(followup));
+    }
+
+    Ok(messages)
+}
+
 pub async fn stream_solve<F>(
     cfg: &AppConfig,
     screenshots: &[CapturedImage],
+    prior_turns: &[ConversationTurn],
+    user_text: Option<&str>,
     request_id: u64,
     active_counter: &Arc<AtomicU64>,
     mut on_delta: F,
@@ -252,9 +420,7 @@ pub async fn stream_solve<F>(
 where
     F: FnMut(DeltaKind, String),
 {
-    if screenshots.is_empty() {
-        return Err(anyhow!("没有可用的题目截图，请先截屏"));
-    }
+    let messages = build_messages(cfg, screenshots, prior_turns, user_text)?;
 
     let base_url = cfg.api_base_url.trim();
     if base_url.is_empty() {
@@ -273,49 +439,11 @@ where
         ));
     }
 
-    let mut user_content = Vec::with_capacity(screenshots.len() + 1);
-    // Must not presuppose a programming problem: the system prompt has a separate format for
-    // multiple-choice / fill-in questions, and "write code" here would contradict it.
-    let task = format!(
-        "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。",
-        cfg.language
-    );
-    let intro = if screenshots.len() == 1 {
-        task
-    } else {
-        format!(
-            "以下 {} 张按顺序截取的屏幕图片是同一道题目的不同部分，请综合识别。{task}",
-            screenshots.len()
-        )
-    };
-    user_content.push(json!({
-        "type": "text",
-        "text": intro
-    }));
-    for shot in screenshots {
-        user_content.push(json!({
-            "type": "image_url",
-            "image_url": {
-                "url": shot.data_url,
-                "detail": "high"
-            }
-        }));
-    }
-
     let payload = json!({
         "model": model,
         "stream": true,
         "temperature": 0.2,
-        "messages": [
-            {
-                "role": "system",
-                "content": build_system_prompt(&cfg.language, &cfg.extra_instruction)
-            },
-            {
-                "role": "user",
-                "content": user_content
-            }
-        ]
+        "messages": messages
     });
 
     let url = build_chat_completions_url(base_url);
@@ -703,7 +831,7 @@ mod tests {
         }];
         let counter = Arc::new(AtomicU64::new(7));
         let mut out = String::new();
-        let res = stream_solve(&cfg, &shots, 7, &counter, |kind, t| {
+        let res = stream_solve(&cfg, &shots, &[], None, 7, &counter, |kind, t| {
             if kind == DeltaKind::Content {
                 out.push_str(&t);
             }
@@ -743,5 +871,61 @@ mod tests {
         let py = build_system_prompt("Python", "只用标准库");
         assert!(py.contains("参考代码 (Python)"));
         assert!(py.contains("只用标准库"));
+    }
+
+    #[test]
+    fn build_messages_supports_text_only_question() {
+        let cfg = AppConfig::default();
+        let msgs = build_messages(&cfg, &[], &[], Some("给定数组求两数之和")).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert!(msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("给定数组求两数之和"));
+    }
+
+    #[test]
+    fn build_messages_builds_multiturn_followup_with_screenshots() {
+        let cfg = AppConfig::default();
+        let shots = vec![CapturedImage {
+            data_url: "data:image/jpeg;base64,AA==".into(),
+            width: 100,
+            height: 100,
+            monitor_label: "m1".into(),
+        }];
+        let history = vec![ConversationTurn {
+            user_text: None,
+            answer: "先用哈希表做。".into(),
+            reasoning: String::new(),
+        }];
+        let msgs = build_messages(&cfg, &shots, &history, Some("能优化空间复杂度吗？")).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1]["role"], "user");
+        assert!(msgs[1]["content"].is_array());
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "先用哈希表做。");
+        assert_eq!(msgs[3]["role"], "user");
+        assert!(msgs[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("能优化空间复杂度吗？"));
+    }
+
+    #[test]
+    fn build_messages_skips_empty_assistant_turn_on_followup() {
+        let cfg = AppConfig::default();
+        let history = vec![ConversationTurn {
+            user_text: Some("第一问".into()),
+            answer: String::new(),
+            reasoning: String::new(),
+        }];
+        let msgs = build_messages(&cfg, &[], &history, Some("第二问")).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "user");
+        let combined = msgs[1]["content"].as_str().unwrap();
+        assert!(combined.contains("第一问"));
+        assert!(combined.contains("第二问"));
     }
 }

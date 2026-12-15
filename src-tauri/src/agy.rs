@@ -1,6 +1,6 @@
 use crate::capture::CapturedImage;
 use crate::config::AppConfig;
-use crate::llm::{build_system_prompt, DeltaKind};
+use crate::llm::{build_system_prompt, ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -180,9 +180,58 @@ pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>> {
         .context("Failed to decode screenshot base64 payload")
 }
 
-fn configure_command(bin: &Path) -> Command {
+/// Normalizes an optional proxy setting (e.g. `127.0.0.1:7897` -> `http://127.0.0.1:7897`).
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn merged_no_proxy(existing: Option<&str>) -> String {
+    let mut items: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for host in ["localhost", "127.0.0.1", "::1"] {
+        if !items
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(host))
+        {
+            items.push(host.to_string());
+        }
+    }
+    items.join(",")
+}
+
+fn configure_command(bin: &Path, proxy: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
+    if let Some(proxy_url) = normalize_proxy_url(proxy) {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, &proxy_url);
+        }
+        let existing_no_proxy = std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok());
+        let no_proxy = merged_no_proxy(existing_no_proxy.as_deref());
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+    }
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -191,12 +240,12 @@ fn configure_command(bin: &Path) -> Command {
     cmd
 }
 
-pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>> {
+pub async fn list_agy_models(configured_path: &str, proxy: &str) -> Result<Vec<AgyModelInfo>> {
     let bin = resolve_agy_binary(configured_path).ok_or_else(|| {
         anyhow!("未找到本机 agy CLI（请确认已安装 Antigravity CLI 或填写正确的可执行文件路径）")
     })?;
 
-    let mut cmd = configure_command(&bin);
+    let mut cmd = configure_command(&bin, proxy);
     cmd.arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -232,17 +281,102 @@ pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>>
 pub async fn test_agy_connection(cfg: &AppConfig) -> Result<String> {
     let bin = resolve_agy_binary(&cfg.agy_cli_path)
         .ok_or_else(|| anyhow!("未找到本机 agy CLI（当前路径配置：{}）", cfg.agy_cli_path))?;
-    let models = list_agy_models(&cfg.agy_cli_path).await?;
+    let models = list_agy_models(&cfg.agy_cli_path, &cfg.agy_proxy).await?;
+    let proxy_note = normalize_proxy_url(&cfg.agy_proxy)
+        .map(|p| format!("，代理: {p}"))
+        .unwrap_or_default();
     Ok(format!(
-        "本机 agy CLI 可用 ({})，已获取 {} 个模型",
+        "本机 agy CLI 可用 ({})，已获取 {} 个模型{proxy_note}",
         bin.display(),
         models.len()
     ))
 }
 
+pub fn build_agy_prompt(
+    cfg: &AppConfig,
+    image_paths: &[PathBuf],
+    prior_turns: &[ConversationTurn],
+    user_text: Option<&str>,
+) -> Result<String> {
+    let clean_text = user_text.map(str::trim).filter(|s| !s.is_empty());
+    if image_paths.is_empty() && prior_turns.is_empty() && clean_text.is_none() {
+        return Err(anyhow!("没有可用的题目截图或文字内容"));
+    }
+
+    let system_prompt = build_system_prompt(&cfg.language, &cfg.extra_instruction);
+    let mut sections = vec![system_prompt];
+
+    if !image_paths.is_empty() {
+        let paths_list = image_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}. {}", i + 1, p.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let multi_note = if image_paths.len() > 1 {
+            format!(
+                "以下共 {} 张按顺序截取的屏幕图片属于同一道题目的连续分段，请务必全部读取后综合识别。\n",
+                image_paths.len()
+            )
+        } else {
+            String::new()
+        };
+        sections.push(format!(
+            "{multi_note}请立刻使用 read_file 工具依次读取以下全部屏幕截图文件，禁止修改任何文件或执行任何 shell 命令，读取完成后按格式输出中文 Markdown 解答：\n{paths_list}"
+        ));
+    } else {
+        sections.push(
+            "本次没有截图文件，禁止调用任何工具、禁止读取文件或执行 shell 命令，请直接依据下方文字内容作答："
+                .to_string(),
+        );
+    }
+
+    if !prior_turns.is_empty() {
+        let mut history_lines = Vec::new();
+        for (idx, turn) in prior_turns.iter().enumerate() {
+            let question = turn
+                .user_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("[题目截图]");
+            history_lines.push(format!("第 {} 轮用户：{question}", idx + 1));
+            if !turn.answer.trim().is_empty() {
+                history_lines.push(format!(
+                    "第 {} 轮助手解答：\n{}",
+                    idx + 1,
+                    turn.answer.trim()
+                ));
+            }
+        }
+        sections.push(format!(
+            "【已有对话上下文】\n{}",
+            history_lines.join("\n\n")
+        ));
+    }
+
+    if let Some(text) = clean_text {
+        if !prior_turns.is_empty() {
+            sections.push(format!(
+                "【用户最新追问】\n{text}\n\n请基于以上原题（含截图与已有对话上下文）继续回答用户追问，直接输出简洁的中文 Markdown（若涉及参考代码且用户未指定其他语言，请默认使用 {}）。",
+                cfg.language
+            ));
+        } else {
+            sections.push(format!(
+                "【题目内容】\n{text}\n\n请直接按上述格式输出中文 Markdown 解答（若为编程题，请使用 {} 给出完整参考代码）。",
+                cfg.language
+            ));
+        }
+    }
+
+    Ok(sections.join("\n\n"))
+}
+
 pub async fn stream_solve_agy<F>(
     cfg: &AppConfig,
     screenshots: &[CapturedImage],
+    prior_turns: &[ConversationTurn],
+    user_text: Option<&str>,
     request_id: u64,
     active_counter: &Arc<AtomicU64>,
     mut on_delta: F,
@@ -250,10 +384,6 @@ pub async fn stream_solve_agy<F>(
 where
     F: FnMut(DeltaKind, String),
 {
-    if screenshots.is_empty() {
-        return Err(anyhow!("没有可用的题目截图，请先截屏"));
-    }
-
     let bin = resolve_agy_binary(&cfg.agy_cli_path).ok_or_else(|| {
         anyhow!(
             "未找到本机 agy CLI（当前路径配置：{}），请先安装或在设置中指定路径",
@@ -261,11 +391,8 @@ where
         )
     })?;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "screensolver_agy_{}_{}",
-        std::process::id(),
-        request_id
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ssovler_agy_{}_{}", std::process::id(), request_id));
     std::fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("创建临时截图目录失败: {}", tmp_dir.display()))?;
     let _guard = TempDirGuard(tmp_dir.clone());
@@ -279,22 +406,10 @@ where
         image_paths.push(img_path);
     }
 
-    let system_prompt = build_system_prompt(&cfg.language, &cfg.extra_instruction);
-    let paths_list = image_paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| format!("{}. {}", i + 1, p.display()))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let prompt = format!(
-        "{system_prompt}\n\n\
-请立刻使用 read_file 工具依次读取以下全部屏幕截图文件，禁止修改任何文件或执行任何 shell 命令，读取完成后直接按上述格式输出中文 Markdown 解答：\n\
-{paths_list}"
-    );
+    let prompt = build_agy_prompt(cfg, &image_paths, prior_turns, user_text)?;
 
     let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
-    let mut cmd = configure_command(&bin);
+    let mut cmd = configure_command(&bin, &cfg.agy_proxy);
     cmd.current_dir(&tmp_dir).args([
         "-p",
         &prompt,
@@ -446,5 +561,59 @@ mod tests {
         let url = "data:image/jpeg;base64,SGVsbG8=";
         let bytes = decode_data_url(url).expect("decode base64");
         assert_eq!(bytes, b"Hello");
+    }
+
+    #[test]
+    fn build_agy_prompt_for_text_only_question() {
+        let cfg = AppConfig::default();
+        let prompt = build_agy_prompt(&cfg, &[], &[], Some("求最长递增子序列长度")).unwrap();
+        assert!(prompt.contains("禁止调用任何工具"));
+        assert!(prompt.contains("【题目内容】"));
+        assert!(prompt.contains("求最长递增子序列长度"));
+    }
+
+    #[test]
+    fn build_agy_prompt_for_followup_with_screenshots_and_history() {
+        let cfg = AppConfig::default();
+        let paths = vec![PathBuf::from("screen_1.jpg")];
+        let history = vec![ConversationTurn {
+            user_text: None,
+            answer: "使用动态规划求解。".into(),
+            reasoning: String::new(),
+        }];
+        let prompt = build_agy_prompt(
+            &cfg,
+            &paths,
+            &history,
+            Some("时间复杂度能降到 O(n log n) 吗？"),
+        )
+        .unwrap();
+        assert!(prompt.contains("screen_1.jpg"));
+        assert!(prompt.contains("【已有对话上下文】"));
+        assert!(prompt.contains("使用动态规划求解。"));
+        assert!(prompt.contains("【用户最新追问】"));
+        assert!(prompt.contains("时间复杂度能降到 O(n log n) 吗？"));
+    }
+
+    #[test]
+    fn normalize_proxy_url_handles_empty_bare_host_and_schemes() {
+        assert_eq!(normalize_proxy_url("  "), None);
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:7891"),
+            Some("socks5://127.0.0.1:7891".to_string())
+        );
+    }
+
+    #[test]
+    fn merged_no_proxy_ensures_loopback_entries_without_duplicates() {
+        assert_eq!(
+            merged_no_proxy(Some("localhost,example.com")),
+            "localhost,example.com,127.0.0.1,::1"
+        );
+        assert_eq!(merged_no_proxy(None), "localhost,127.0.0.1,::1");
     }
 }

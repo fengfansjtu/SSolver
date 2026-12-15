@@ -11,6 +11,7 @@ use config::{
     LoadedConfig, SessionInfo,
 };
 use http_api::{spawn_http_server, ActionDispatcher, HttpState};
+use llm::ConversationTurn;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,51 +45,163 @@ struct ClickThroughPayload {
     enabled: bool,
 }
 
-/// Snapshot of both screenshot lists. `version` grows with every change, so the UI can drop a
-/// snapshot that arrives after a newer one (e.g. a late append racing a clear).
+/// Snapshot of the current question's screenshots and conversation turns. `version` grows with
+/// every change, so the UI can drop a snapshot that arrives after a newer one.
 #[derive(Debug, Clone, Serialize)]
 struct ShotsPayload {
     version: u64,
-    pending: Vec<CapturedImage>,
     solved: Vec<CapturedImage>,
-    error: Option<String>,
+    /// Completed turns prior to the active turn.
+    history: Vec<ConversationTurn>,
+    /// User prompt of the active (latest) turn, if any.
+    active_user_text: Option<String>,
 }
 
-/// Both screenshot lists sit behind one lock, so clear / append / solve each check and change
-/// them in a single step: nothing can slip in between "is this still valid?" and the change.
+/// Accumulates streamed chunks for the active request so follow-ups and stop-then-follow-up have
+/// the complete (or partial) assistant text without needing a round-trip from the frontend.
+#[derive(Default)]
+pub struct StreamBuffer {
+    pub request_id: u64,
+    pub answer: String,
+    pub reasoning: String,
+}
+
+/// Screenshots and conversation turns of the current question sit behind one lock, so
+/// clear / solve / append / text follow-up each check and update them atomically.
 #[derive(Default)]
 pub struct ShotQueues {
-    /// Added with "append" and not sent to the model yet; the next solve sends them.
-    pub pending: Vec<CapturedImage>,
-    /// Sent with the most recent solve; "regenerate" and the language switch reuse exactly these.
-    /// Kept apart from `pending` so a solve started while another is still streaming never drags
-    /// the previous question's screenshots into the new request.
+    /// Screenshots belonging to the current question. A fresh solve (`Alt+Shift+S`) replaces
+    /// this list; an append (`Alt+Shift+A`) pushes the next screenshot onto it and re-solves;
+    /// text follow-ups, "regenerate", and language switching keep these as context.
     pub solved: Vec<CapturedImage>,
+    /// Ordered conversation turns for the current question (`turns[0]` is the initial question,
+    /// subsequent entries are follow-ups).
+    pub turns: Vec<ConversationTurn>,
+    pub active_turn_req_id: Option<u64>,
     pub version: u64,
-    /// Bumped by "clear": an append whose capture started before it is discarded.
-    pub clear_epoch: u64,
 }
 
 impl ShotQueues {
+    /// Applies a captured screenshot to the current question: replaces when `append` is false
+    /// (new question) or appends when `append` is true (follow-up screenshot), resetting the
+    /// turn list to a fresh single-turn solve and returning the full screenshot list.
+    fn apply_capture(
+        &mut self,
+        img: CapturedImage,
+        append: bool,
+        req_id: u64,
+    ) -> Vec<CapturedImage> {
+        if append {
+            self.solved.push(img);
+        } else {
+            self.solved = vec![img];
+        }
+        self.turns = vec![ConversationTurn {
+            user_text: None,
+            answer: String::new(),
+            reasoning: String::new(),
+        }];
+        self.active_turn_req_id = Some(req_id);
+        self.solved.clone()
+    }
+
+    /// Saves streamed text into the active turn if it still matches `req_id`.
+    fn commit_active_stream(&mut self, req_id: u64, answer: &str, reasoning: &str) {
+        if self.active_turn_req_id != Some(req_id) {
+            return;
+        }
+        if let Some(last) = self.turns.last_mut() {
+            last.answer = answer.to_string();
+            last.reasoning = reasoning.to_string();
+        }
+    }
+
+    /// Starts either a fresh text question (`follow_up = false`) or a follow-up turn on top of
+    /// existing screenshots and prior turns (`follow_up = true`).
+    fn apply_text_prompt(
+        &mut self,
+        text: String,
+        follow_up: bool,
+        req_id: u64,
+    ) -> (Vec<CapturedImage>, Vec<ConversationTurn>, String) {
+        if !follow_up || (self.solved.is_empty() && self.turns.is_empty()) {
+            self.solved.clear();
+            self.turns.clear();
+        }
+        let prior_turns = self.turns.clone();
+        self.turns.push(ConversationTurn {
+            user_text: Some(text.clone()),
+            answer: String::new(),
+            reasoning: String::new(),
+        });
+        self.active_turn_req_id = Some(req_id);
+        (self.solved.clone(), prior_turns, text)
+    }
+
+    /// Re-runs the latest turn (screenshot or text/follow-up), keeping any earlier turns intact.
+    fn prepare_regenerate(
+        &mut self,
+        req_id: u64,
+    ) -> Option<(Vec<CapturedImage>, Vec<ConversationTurn>, Option<String>)> {
+        if self.solved.is_empty() && self.turns.is_empty() {
+            return None;
+        }
+        if self.turns.is_empty() {
+            self.turns.push(ConversationTurn {
+                user_text: None,
+                answer: String::new(),
+                reasoning: String::new(),
+            });
+        }
+        let last_idx = self.turns.len() - 1;
+        let user_text = {
+            let last = &mut self.turns[last_idx];
+            last.answer.clear();
+            last.reasoning.clear();
+            last.user_text.clone()
+        };
+        let prior_turns = self.turns[..last_idx].to_vec();
+        self.active_turn_req_id = Some(req_id);
+        Some((self.solved.clone(), prior_turns, user_text))
+    }
+
+    fn clear(&mut self) {
+        self.solved.clear();
+        self.turns.clear();
+        self.active_turn_req_id = None;
+    }
+
     /// Records a change and emits the new snapshot. Called with the lock held, so snapshots go
     /// out in version order.
-    fn publish(&mut self, app: &AppHandle, error: Option<String>) {
+    fn publish(&mut self, app: &AppHandle) {
         self.version += 1;
+        let split = self.turns.len().saturating_sub(1);
+        let history = self.turns[..split].to_vec();
+        let active_user_text = self.turns.last().and_then(|t| t.user_text.clone());
         let _ = app.emit(
             "shots-updated",
             ShotsPayload {
                 version: self.version,
-                pending: self.pending.clone(),
                 solved: self.solved.clone(),
-                error,
+                history,
+                active_user_text,
             },
         );
+    }
+}
+
+fn flush_stream_buffer_into_shots(buf: &std::sync::Mutex<StreamBuffer>, q: &mut ShotQueues) {
+    if let Ok(b) = buf.lock() {
+        if b.request_id != 0 {
+            q.commit_active_stream(b.request_id, &b.answer, &b.reasoning);
+        }
     }
 }
 
 pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub shots: Mutex<ShotQueues>,
+    pub stream_buffer: Arc<std::sync::Mutex<StreamBuffer>>,
     /// Set while the overlay is hidden for a screen grab; a second trigger in that window would
     /// re-show the overlay mid-capture (and get it into the screenshot), so it is ignored.
     pub capturing: Arc<AtomicBool>,
@@ -103,6 +216,8 @@ pub struct AppState {
     pub config_warning: std::sync::Mutex<Option<String>>,
     /// False while an unreadable config file must not be overwritten by implicit saves.
     pub config_persist: AtomicBool,
+    /// True when Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeded on the overlay.
+    pub capture_excluded: Arc<AtomicBool>,
 }
 
 /// The single write path for the config: mutate under the write lock and save before releasing
@@ -184,25 +299,60 @@ fn apply_native_window_opacity(win: &WebviewWindow, opacity: f32) {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(hwnd) = win.hwnd() {
-            use windows_sys::Win32::Foundation::HWND;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
-                WS_EX_LAYERED,
-            };
-            let raw_hwnd = hwnd.0 as HWND;
-            let byte = (alpha * 255.0).round() as u8;
-            unsafe {
-                let ex = GetWindowLongW(raw_hwnd, GWL_EXSTYLE);
-                if (ex & WS_EX_LAYERED as i32) == 0 {
-                    SetWindowLongW(raw_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(hwnd) = win_clone.hwnd() {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE,
+                    LWA_ALPHA, WS_EX_LAYERED,
+                };
+                let raw_hwnd = hwnd.0 as HWND;
+                let byte = (alpha * 255.0).round() as u8;
+                unsafe {
+                    let ex = GetWindowLongW(raw_hwnd, GWL_EXSTYLE);
+                    if (ex & WS_EX_LAYERED as i32) == 0 {
+                        SetWindowLongW(raw_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+                    }
+                    SetLayeredWindowAttributes(raw_hwnd, 0, byte, LWA_ALPHA);
                 }
-                SetLayeredWindowAttributes(raw_hwnd, 0, byte, LWA_ALPHA);
             }
-        }
+        });
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let _ = (win, alpha);
+}
+
+/// Applies or clears Windows `WDA_EXCLUDEFROMCAPTURE` on the overlay window and records whether
+/// capture exclusion is active in `AppState::capture_excluded`.
+fn apply_capture_exclusion(app: &AppHandle, win: &WebviewWindow, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let flag = app.state::<AppState>().capture_excluded.clone();
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            let mut active = false;
+            if let Ok(hwnd) = win_clone.hwnd() {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+                };
+                let affinity = if enabled {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
+                let ok = unsafe { SetWindowDisplayAffinity(hwnd.0 as HWND, affinity) != 0 };
+                active = enabled && ok;
+                if enabled && !ok {
+                    eprintln!("[SSovler] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed; falling back to hide-on-capture");
+                }
+            }
+            flag.store(active, Ordering::SeqCst);
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, win, enabled);
 }
 
 /// Shows the overlay at the position it had when it was hidden (or wherever the user dragged it).
@@ -236,7 +386,14 @@ fn show_overlay(
         let _ = win.set_position(pos);
     }
     let _ = win.set_always_on_top(always_on_top);
-    // Re-applied on every show: the X11 input shape is not guaranteed to survive unmap/map.
+    // Re-applied on every show on X11 (input shape may not survive unmap/map). On Windows,
+    // tao's set_ignore_cursor_events(false) strips WS_EX_LAYERED and resets LWA_ALPHA, so
+    // only re-apply when click_through is enabled.
+    #[cfg(target_os = "windows")]
+    if click_through {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+    #[cfg(not(target_os = "windows"))]
     let _ = win.set_ignore_cursor_events(click_through);
     apply_native_window_opacity(win, opacity);
     match mode {
@@ -246,10 +403,18 @@ fn show_overlay(
             }
         }
         ShowMode::Passive => {
+            let app = app.clone();
             let win = win.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(PASSIVE_SHOW_NOFOCUS).await;
                 let _ = win.set_focusable(true);
+                let current_opacity = app
+                    .state::<AppState>()
+                    .config
+                    .read()
+                    .await
+                    .clamped_opacity();
+                apply_native_window_opacity(&win, current_opacity);
             });
         }
     }
@@ -258,10 +423,11 @@ fn show_overlay(
 /// Turns mouse click-through on/off, persists it and tells the UI.
 async fn set_click_through_state(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
-    update_config(&state, |c| c.click_through = enabled).await?;
+    let cfg = update_config(&state, |c| c.click_through = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_ignore_cursor_events(enabled)
             .map_err(|e| format!("设置鼠标穿透失败: {e}"))?;
+        apply_native_window_opacity(&win, cfg.clamped_opacity());
     }
     let _ = app.emit("click-through-changed", ClickThroughPayload { enabled });
     Ok(())
@@ -270,7 +436,7 @@ async fn set_click_through_state(app: &AppHandle, enabled: bool) -> Result<(), S
 pub async fn toggle_click_through(app: &AppHandle) {
     let current = app.state::<AppState>().config.read().await.click_through;
     if let Err(e) = set_click_through_state(app, !current).await {
-        eprintln!("[ScreenSolver] {e}");
+        eprintln!("[SSovler] {e}");
     }
 }
 
@@ -358,13 +524,23 @@ async fn capture_with_hidden_overlay(
     cfg: &AppConfig,
 ) -> anyhow::Result<CapturedImage> {
     let main_win = app.get_webview_window("main");
-    let foreground = focus::ForegroundGuard::capture();
+    let excluded = cfg.exclude_from_capture
+        && app
+            .state::<AppState>()
+            .capture_excluded
+            .load(Ordering::SeqCst);
     let was_visible = main_win
         .as_ref()
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
+    let should_hide = was_visible && !excluded;
+    let foreground = if !was_visible || should_hide {
+        Some(focus::ForegroundGuard::capture())
+    } else {
+        None
+    };
 
-    if was_visible {
+    if should_hide {
         if let Some(w) = &main_win {
             hide_overlay(app, w);
         }
@@ -377,20 +553,24 @@ async fn capture_with_hidden_overlay(
         .await
         .map_err(|e| anyhow::anyhow!("Capture task panicked: {e}"));
 
-    if let Some(w) = &main_win {
-        show_overlay(
-            app,
-            w,
-            cfg.always_on_top,
-            cfg.click_through,
-            cfg.clamped_opacity(),
-            ShowMode::Passive,
-        );
-        #[cfg(target_os = "windows")]
-        let overlay_hwnd = w.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-        #[cfg(not(target_os = "windows"))]
-        let overlay_hwnd = 0;
-        foreground.restore(overlay_hwnd);
+    if !was_visible || should_hide {
+        if let Some(w) = &main_win {
+            show_overlay(
+                app,
+                w,
+                cfg.always_on_top,
+                cfg.click_through,
+                cfg.clamped_opacity(),
+                ShowMode::Passive,
+            );
+            #[cfg(target_os = "windows")]
+            let overlay_hwnd = w.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+            #[cfg(not(target_os = "windows"))]
+            let overlay_hwnd = 0;
+            if let Some(fg) = foreground {
+                fg.restore(overlay_hwnd);
+            }
+        }
     }
 
     match capture_res {
@@ -403,6 +583,8 @@ async fn capture_with_hidden_overlay(
 async fn run_solve_pipeline(
     app: AppHandle,
     screenshots: Vec<CapturedImage>,
+    prior_turns: Vec<ConversationTurn>,
+    user_text: Option<String>,
     cfg: AppConfig,
     req_id: u64,
 ) {
@@ -418,14 +600,32 @@ async fn run_solve_pipeline(
         handle.abort();
     }
 
+    if let Ok(mut buf) = state.stream_buffer.lock() {
+        *buf = StreamBuffer {
+            request_id: req_id,
+            answer: String::new(),
+            reasoning: String::new(),
+        };
+    }
+
     emit_status(&app, req_id, "streaming", &cfg.language, None);
 
     let counter = state.request_counter.clone();
+    let buf_for_task = state.stream_buffer.clone();
     let app_for_task = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let app_for_delta = app_for_task.clone();
+        let buf_for_delta = buf_for_task.clone();
         let mut seq: u64 = 0;
         let emit_delta = move |kind: llm::DeltaKind, delta: String| {
+            if let Ok(mut buf) = buf_for_delta.lock() {
+                if buf.request_id == req_id {
+                    match kind {
+                        llm::DeltaKind::Content => buf.answer.push_str(&delta),
+                        llm::DeltaKind::Reasoning => buf.reasoning.push_str(&delta),
+                    }
+                }
+            }
             seq += 1;
             let _ = app_for_delta.emit(
                 "solve-chunk",
@@ -439,13 +639,38 @@ async fn run_solve_pipeline(
         };
         let res = match cfg.provider.as_str() {
             "agy_cli" => {
-                agy::stream_solve_agy(&cfg, &screenshots, req_id, &counter, emit_delta).await
+                agy::stream_solve_agy(
+                    &cfg,
+                    &screenshots,
+                    &prior_turns,
+                    user_text.as_deref(),
+                    req_id,
+                    &counter,
+                    emit_delta,
+                )
+                .await
             }
-            _ => llm::stream_solve(&cfg, &screenshots, req_id, &counter, emit_delta).await,
+            _ => {
+                llm::stream_solve(
+                    &cfg,
+                    &screenshots,
+                    &prior_turns,
+                    user_text.as_deref(),
+                    req_id,
+                    &counter,
+                    emit_delta,
+                )
+                .await
+            }
         };
 
         if counter.load(Ordering::SeqCst) != req_id {
             return;
+        }
+        {
+            let task_state = app_for_task.state::<AppState>();
+            let mut q = task_state.shots.lock().await;
+            flush_stream_buffer_into_shots(&buf_for_task, &mut q);
         }
         match res {
             Ok(()) => emit_status(&app_for_task, req_id, "done", &cfg.language, None),
@@ -462,108 +687,73 @@ async fn run_solve_pipeline(
     *task_slot = Some(handle);
 }
 
-pub async fn trigger_capture_and_solve(app: AppHandle) {
+async fn capture_and_dispatch(app: AppHandle, append: bool) {
     let state = app.state::<AppState>();
     let Some(capture_guard) = try_begin_capture(&state) else {
         return;
     };
     let cfg = state.config.read().await.clone();
 
-    // A new question starts now: the previous answer (possibly still streaming) is cancelled
+    // A new request starts now: any previous answer (possibly still streaming) is cancelled
     // before the screen is grabbed, and nothing it emits afterwards reaches the UI.
     let req_id = begin_request(&state).await;
     emit_status(&app, req_id, "capturing", &cfg.language, None);
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
-    drop(capture_guard);
 
     let img = match captured {
         Ok(img) => img,
         Err(err) => {
+            drop(capture_guard);
             if is_current_request(&state, req_id) {
+                let prefix = if append {
+                    "追加截屏失败"
+                } else {
+                    "截屏失败"
+                };
                 emit_status(
                     &app,
                     req_id,
                     "error",
                     &cfg.language,
-                    Some(format!("截屏失败：{err:#}")),
+                    Some(format!("{prefix}：{err:#}")),
                 );
             }
             return;
         }
     };
 
-    // This question = the appended pages + this capture; the append queue is consumed.
     let shots = {
         let mut q = state.shots.lock().await;
         if !is_current_request(&state, req_id) {
             return; // cleared or superseded while the screen was being captured
         }
-        let mut shots = std::mem::take(&mut q.pending);
-        shots.push(img);
-        q.solved = shots.clone();
-        q.publish(&app, None);
+        let shots = q.apply_capture(img, append, req_id);
+        q.publish(&app);
         shots
     };
-    run_solve_pipeline(app, shots, cfg, req_id).await;
+    drop(capture_guard);
+    run_solve_pipeline(app, shots, Vec::new(), None, cfg, req_id).await;
 }
 
-/// Sends the appended screenshots as a new question, without taking another capture.
-pub async fn solve_pending_shots(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if state.shots.lock().await.pending.is_empty() {
-        return;
-    }
-    let cfg = state.config.read().await.clone();
-    let req_id = begin_request(&state).await;
-    let shots = {
-        let mut q = state.shots.lock().await;
-        if q.pending.is_empty() || !is_current_request(&state, req_id) {
-            return;
-        }
-        let shots = std::mem::take(&mut q.pending);
-        q.solved = shots.clone();
-        q.publish(&app, None);
-        shots
-    };
-    run_solve_pipeline(app, shots, cfg, req_id).await;
+pub async fn trigger_capture_and_solve(app: AppHandle) {
+    capture_and_dispatch(app, false).await;
 }
 
 pub async fn trigger_append_capture(app: AppHandle) {
-    let state = app.state::<AppState>();
-    let Some(capture_guard) = try_begin_capture(&state) else {
-        return;
-    };
-    let cfg = state.config.read().await.clone();
-    let epoch = state.shots.lock().await.clear_epoch;
-
-    let captured = capture_with_hidden_overlay(&app, &cfg).await;
-    drop(capture_guard);
-
-    // Checked and changed under the same lock, so a clear cannot slip in between.
-    let mut q = state.shots.lock().await;
-    if q.clear_epoch != epoch {
-        return; // "clear" was pressed while capturing
-    }
-    // Appending never touches the answer that may still be streaming for the previous question.
-    match captured {
-        Ok(img) => {
-            q.pending.push(img);
-            q.publish(&app, None);
-        }
-        Err(err) => q.publish(&app, Some(format!("追加截屏失败：{err:#}"))),
-    }
+    capture_and_dispatch(app, true).await;
 }
 
 pub async fn perform_clear_session(app: &AppHandle) {
     let state = app.state::<AppState>();
     let req_id = begin_request(&state).await;
+    if let Ok(mut buf) = state.stream_buffer.lock() {
+        *buf = StreamBuffer::default();
+    }
     {
         let mut q = state.shots.lock().await;
-        q.clear_epoch += 1;
-        q.pending.clear();
-        q.solved.clear();
-        q.publish(app, None);
+        q.clear();
+        q.publish(app);
     }
     let lang = state.config.read().await.language.clone();
     emit_status(app, req_id, "idle", &lang, None);
@@ -686,6 +876,7 @@ async fn save_config_cmd(
         let _ = win.set_always_on_top(config.always_on_top);
         let _ = win.set_ignore_cursor_events(config.click_through);
         apply_native_window_opacity(&win, config.clamped_opacity());
+        apply_capture_exclusion(&app, &win, config.exclude_from_capture);
     }
     let _ = app.emit(
         "click-through-changed",
@@ -795,22 +986,51 @@ async fn regenerate_with_language(
     language: String,
 ) -> Result<(), String> {
     let cfg = update_config(&state, |c| c.language = language).await?;
-
-    let shots = state.shots.lock().await.solved.clone();
-    if shots.is_empty() {
-        return Ok(());
-    }
-
     let req_id = begin_request(&state).await;
+
+    let prepared = {
+        let mut q = state.shots.lock().await;
+        let prepared = q.prepare_regenerate(req_id);
+        if prepared.is_some() {
+            q.publish(&app);
+        }
+        prepared
+    };
+    let Some((shots, prior_turns, user_text)) = prepared else {
+        return Ok(());
+    };
+
     tauri::async_runtime::spawn(async move {
-        run_solve_pipeline(app, shots, cfg, req_id).await;
+        run_solve_pipeline(app, shots, prior_turns, user_text, cfg, req_id).await;
     });
     Ok(())
 }
 
 #[tauri::command]
-async fn solve_pending(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn(solve_pending_shots(app));
+async fn submit_text_prompt(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    text: String,
+    follow_up: bool,
+) -> Result<(), String> {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请输入题目或追问内容".to_string());
+    }
+    let cfg = state.config.read().await.clone();
+    let req_id = begin_request(&state).await;
+
+    let (shots, prior_turns, prompt) = {
+        let mut q = state.shots.lock().await;
+        flush_stream_buffer_into_shots(&state.stream_buffer, &mut q);
+        let res = q.apply_text_prompt(trimmed, follow_up, req_id);
+        q.publish(&app);
+        res
+    };
+
+    tauri::async_runtime::spawn(async move {
+        run_solve_pipeline(app, shots, prior_turns, Some(prompt), cfg, req_id).await;
+    });
     Ok(())
 }
 
@@ -818,6 +1038,10 @@ async fn solve_pending(app: AppHandle) -> Result<(), String> {
 async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     // A new id marks the stopped stream stale; "done" under that id keeps the partial answer.
     let req_id = begin_request(&state).await;
+    {
+        let mut q = state.shots.lock().await;
+        flush_stream_buffer_into_shots(&state.stream_buffer, &mut q);
+    }
     let lang = state.config.read().await.language.clone();
     emit_status(&app, req_id, "done", &lang, None);
     Ok(())
@@ -839,9 +1063,13 @@ async fn test_api_connection(config: AppConfig) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn list_agy_models(agy_cli_path: Option<String>) -> Result<Vec<agy::AgyModelInfo>, String> {
+async fn list_agy_models(
+    agy_cli_path: Option<String>,
+    agy_proxy: Option<String>,
+) -> Result<Vec<agy::AgyModelInfo>, String> {
     let path = agy_cli_path.unwrap_or_else(|| "agy".to_string());
-    agy::list_agy_models(&path)
+    let proxy = agy_proxy.unwrap_or_default();
+    agy::list_agy_models(&path, &proxy)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -903,13 +1131,13 @@ pub fn run() {
     } = load_config();
     if config_warning.is_some() {
         eprintln!(
-            "[ScreenSolver] {}",
+            "[SSovler] {}",
             config_warning.as_deref().unwrap_or_default()
         );
     }
     if initial_config.ensure_http_token() && config_persist {
         if let Err(e) = save_config(&initial_config) {
-            eprintln!("[ScreenSolver] Failed to persist generated HTTP token: {e:#}");
+            eprintln!("[SSovler] Failed to persist generated HTTP token: {e:#}");
         }
     }
     let shared_config = Arc::new(RwLock::new(initial_config.clone()));
@@ -917,6 +1145,7 @@ pub fn run() {
     let app_state = AppState {
         config: shared_config.clone(),
         shots: Mutex::new(ShotQueues::default()),
+        stream_buffer: Arc::new(std::sync::Mutex::new(StreamBuffer::default())),
         capturing: Arc::new(AtomicBool::new(false)),
         request_counter: Arc::new(AtomicU64::new(0)),
         active_task: Arc::new(Mutex::new(None)),
@@ -925,6 +1154,7 @@ pub fn run() {
         last_position: std::sync::Mutex::new(None),
         config_warning: std::sync::Mutex::new(config_warning),
         config_persist: AtomicBool::new(config_persist),
+        capture_excluded: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -937,7 +1167,7 @@ pub fn run() {
             capture_and_solve,
             append_capture,
             regenerate_with_language,
-            solve_pending,
+            submit_text_prompt,
             stop_generation,
             clear_session,
             test_api_connection,
@@ -959,6 +1189,7 @@ pub fn run() {
                 let _ = win.set_always_on_top(initial_config.always_on_top);
                 let _ = win.set_ignore_cursor_events(initial_config.click_through);
                 apply_native_window_opacity(&win, initial_config.clamped_opacity());
+                apply_capture_exclusion(&handle, &win, initial_config.exclude_from_capture);
             }
 
             spawn_http_server(HttpState {
@@ -976,5 +1207,115 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running ScreenSolver application");
+        .expect("error while running SSovler application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_shot(label: &str) -> CapturedImage {
+        CapturedImage {
+            data_url: format!("data:image/jpeg;base64,{label}"),
+            width: 1920,
+            height: 1080,
+            monitor_label: label.to_string(),
+        }
+    }
+
+    #[test]
+    fn fresh_capture_replaces_existing_shots() {
+        let mut q = ShotQueues::default();
+        let first = q.apply_capture(mock_shot("p1"), false, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].monitor_label, "p1");
+        assert_eq!(q.turns.len(), 1);
+
+        let second = q.apply_capture(mock_shot("q2"), false, 2);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].monitor_label, "q2");
+        assert_eq!(q.solved.len(), 1);
+        assert_eq!(q.turns.len(), 1);
+    }
+
+    #[test]
+    fn append_capture_accumulates_follow_up_shots_in_order() {
+        let mut q = ShotQueues::default();
+        q.apply_capture(mock_shot("s1"), false, 1);
+        let after_second = q.apply_capture(mock_shot("s2"), true, 2);
+        let after_third = q.apply_capture(mock_shot("s3"), true, 3);
+
+        let labels: Vec<&str> = after_third
+            .iter()
+            .map(|s| s.monitor_label.as_str())
+            .collect();
+        assert_eq!(after_second.len(), 2);
+        assert_eq!(labels, vec!["s1", "s2", "s3"]);
+        assert_eq!(q.solved.len(), 3);
+    }
+
+    #[test]
+    fn append_capture_when_empty_starts_with_single_shot() {
+        let mut q = ShotQueues::default();
+        let shots = q.apply_capture(mock_shot("first"), true, 1);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].monitor_label, "first");
+    }
+
+    #[test]
+    fn clear_resets_shots_before_next_append() {
+        let mut q = ShotQueues::default();
+        q.apply_capture(mock_shot("old"), false, 1);
+        q.clear();
+        assert!(q.solved.is_empty());
+        assert!(q.turns.is_empty());
+
+        let shots = q.apply_capture(mock_shot("new"), true, 2);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].monitor_label, "new");
+    }
+
+    #[test]
+    fn text_prompt_supports_new_and_screenshot_followup_turns() {
+        let mut q = ShotQueues::default();
+        q.apply_capture(mock_shot("screen"), false, 1);
+        q.commit_active_stream(1, "初步解答", "思考");
+
+        let (shots, prior, prompt) = q.apply_text_prompt("为什么不用双指针？".into(), true, 2);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].answer, "初步解答");
+        assert_eq!(prompt, "为什么不用双指针？");
+        assert_eq!(q.turns.len(), 2);
+
+        q.commit_active_stream(2, "因为数组无序。", "");
+        let (shots2, prior2, prompt2) = q.apply_text_prompt("排序后呢？".into(), true, 3);
+        assert_eq!(shots2.len(), 1);
+        assert_eq!(prior2.len(), 2);
+        assert_eq!(prior2[1].answer, "因为数组无序。");
+        assert_eq!(prompt2, "排序后呢？");
+
+        let (fresh_shots, fresh_prior, fresh_prompt) =
+            q.apply_text_prompt("新题：反转链表".into(), false, 4);
+        assert!(fresh_shots.is_empty());
+        assert!(fresh_prior.is_empty());
+        assert_eq!(fresh_prompt, "新题：反转链表");
+        assert_eq!(q.turns.len(), 1);
+    }
+
+    #[test]
+    fn prepare_regenerate_preserves_history_and_clears_last_answer() {
+        let mut q = ShotQueues::default();
+        q.apply_capture(mock_shot("s1"), false, 1);
+        q.commit_active_stream(1, "A1", "");
+        q.apply_text_prompt("追问1".into(), true, 2);
+        q.commit_active_stream(2, "A2", "");
+
+        let (shots, prior, user_text) = q.prepare_regenerate(3).unwrap();
+        assert_eq!(shots.len(), 1);
+        assert_eq!(prior.len(), 1);
+        assert_eq!(prior[0].answer, "A1");
+        assert_eq!(user_text.as_deref(), Some("追问1"));
+        assert!(q.turns[1].answer.is_empty());
+    }
 }

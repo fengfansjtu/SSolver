@@ -14,8 +14,11 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
+  cursor: default !important;
 }
 
 html,
@@ -54,11 +57,6 @@ body,
   border-bottom: 1px solid var(--border);
   user-select: none;
   flex-shrink: 0;
-  cursor: grab;
-}
-
-.titlebar:active {
-  cursor: grabbing;
 }
 
 /* Blank areas outside the answer text move the window (see handleWindowDragStart). */
@@ -128,7 +126,6 @@ body,
 }
 
 .titlebar-actions {
-  cursor: default;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -143,7 +140,6 @@ select.lang-select {
   padding: 3px 6px;
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
   outline: none;
 }
 
@@ -162,7 +158,6 @@ button.btn {
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 12px;
-  cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
   white-space: nowrap;
 }
@@ -174,7 +169,6 @@ button.btn:hover:not(:disabled) {
 
 button.btn:disabled {
   opacity: 0.5;
-  cursor: not-allowed;
 }
 
 button.btn-primary {
@@ -214,7 +208,6 @@ button.btn-pinned {
 .opacity-slider {
   width: 56px;
   accent-color: var(--accent);
-  cursor: pointer;
   margin: 0;
 }
 
@@ -232,7 +225,6 @@ button.btn-pinned {
   gap: 8px;
   font-size: 12.5px;
   color: var(--text);
-  cursor: pointer;
   padding: 4px 0;
 }
 
@@ -240,7 +232,6 @@ button.btn-pinned {
   width: 15px;
   height: 15px;
   accent-color: var(--accent);
-  cursor: pointer;
 }
 
 /* Warning / Info banner */
@@ -308,12 +299,6 @@ button.btn-pinned {
   object-fit: cover;
   border-radius: 4px;
   border: 1px solid #303a4b;
-}
-
-/* Appended but not sent yet: dashed outline so it reads as "queued", not part of the answer. */
-.shot-chip-pending {
-  border-style: dashed;
-  border-color: var(--accent, #6aa1ff);
 }
 
 .shot-meta {
@@ -408,9 +393,74 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 10px;
   padding-bottom: 6px;
   border-bottom: 1px dashed var(--border);
+}
+
+.answer-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.history-turn {
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.user-question-bubble {
+  margin: 0 0 8px 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  color: var(--text);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.composer-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  max-height: 96px;
+  resize: none;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-family: inherit;
+  outline: none;
+  overflow-y: auto;
+}
+
+.composer-input:focus {
+  border-color: var(--accent);
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .answer-badge {
@@ -454,7 +504,6 @@ kbd {
 .markdown-body .md-link {
   color: var(--accent);
   text-decoration: underline dotted;
-  cursor: help;
 }
 
 .markdown-body .md-image-placeholder {
@@ -472,7 +521,6 @@ kbd {
 }
 
 .reasoning-block summary {
-  cursor: pointer;
   user-select: none;
 }
 
@@ -516,7 +564,6 @@ kbd {
   border-radius: 5px;
   padding: 2px 8px;
   font-size: 11px;
-  cursor: pointer;
 }
 
 .copy-code-btn:hover {

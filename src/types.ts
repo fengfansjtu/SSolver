@@ -17,6 +17,8 @@ export interface AppConfig {
   provider: "openai" | "agy_cli" | string;
   agy_cli_path: string;
   agy_model: string;
+  agy_proxy: string;
+  exclude_from_capture: boolean;
 }
 
 export interface AgyModelInfo {
@@ -66,14 +68,21 @@ export interface ClickThroughEvent {
   enabled: boolean;
 }
 
-/** Snapshot of both screenshot lists ("shots-updated"); `version` only grows. */
+export interface ConversationTurn {
+  user_text: string | null;
+  answer: string;
+  reasoning: string;
+}
+
+/** Snapshot of the current question's screenshots and conversation turns ("shots-updated"); `version` only grows. */
 export interface ShotsUpdatedEvent {
   version: number;
-  /** Appended, not sent yet: the next solve (or "发送追加") sends them. */
-  pending: CapturedImage[];
-  /** Sent with the most recent solve; "重生成" re-sends exactly these. */
+  /** Screenshots for the current question; "重生成" and language switches re-send these, and append/follow-up keeps them. */
   solved: CapturedImage[];
-  error: string | null;
+  /** Completed turns prior to the active turn. */
+  history: ConversationTurn[];
+  /** User prompt of the active (latest) turn, if any. */
+  active_user_text: string | null;
 }
 
 export const SUPPORTED_LANGUAGES = [

@@ -23,7 +23,7 @@ pub struct AppConfig {
     pub window_opacity: f32,
     /// When true the overlay ignores all mouse input: clicks and scrolling go to the window below.
     pub click_through: bool,
-    /// Shared secret required by the local HTTP control API (`?token=` or `X-ScreenSolver-Token`).
+    /// Shared secret required by the local HTTP control API (`?token=` or `X-SSovler-Token`).
     pub http_token: String,
     /// Model backend provider: `"openai"` (OpenAI-compatible HTTP API) or `"agy_cli"` (local `agy` CLI).
     pub provider: String,
@@ -31,6 +31,11 @@ pub struct AppConfig {
     pub agy_cli_path: String,
     /// Model ID passed to `agy --model`.
     pub agy_model: String,
+    /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `agy` CLI subprocesses.
+    pub agy_proxy: String,
+    /// When true on Windows 10 (2004+) / 11, applies `WDA_EXCLUDEFROMCAPTURE` so screenshots and
+    /// screen recordings ignore the overlay without needing to hide it.
+    pub exclude_from_capture: bool,
 }
 
 impl Default for AppConfig {
@@ -54,6 +59,8 @@ impl Default for AppConfig {
             provider: "openai".to_string(),
             agy_cli_path: "agy".to_string(),
             agy_model: "gemini-4-hydrogen-medium".to_string(),
+            agy_proxy: String::new(),
+            exclude_from_capture: true,
         }
     }
 }
@@ -124,6 +131,11 @@ pub fn generate_token() -> String {
 
 pub fn config_file_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("ssovler").join("config.json")
+}
+
+fn legacy_config_file_path() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("screen-solver-mvp").join("config.json")
 }
 
@@ -139,7 +151,14 @@ pub struct LoadedConfig {
 }
 
 pub fn load_config() -> LoadedConfig {
-    load_config_from(&config_file_path())
+    let path = config_file_path();
+    if !path.exists() {
+        let legacy = legacy_config_file_path();
+        if legacy.exists() {
+            return load_config_from(&legacy);
+        }
+    }
+    load_config_from(&path)
 }
 
 pub fn load_config_from(path: &Path) -> LoadedConfig {
@@ -340,11 +359,13 @@ mod tests {
         assert_eq!(cfg.provider, "openai");
         assert_eq!(cfg.agy_cli_path, "agy");
         assert_eq!(cfg.agy_model, "gemini-4-hydrogen-medium");
+        assert!(cfg.agy_proxy.is_empty());
+        assert!(cfg.exclude_from_capture);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "screensolver-test-{tag}-{}-{}",
+            "ssovler-test-{tag}-{}-{}",
             std::process::id(),
             generate_token()
         ));

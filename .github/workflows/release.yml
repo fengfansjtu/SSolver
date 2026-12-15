@@ -63,9 +63,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "ScreenSolver v__VERSION__"
+          releaseName: "SSovler v__VERSION__"
           releaseBody: |
-            ScreenSolver 构建产物：
+            SSovler 构建产物：
             - Linux：`.deb` / `.rpm` / `.AppImage`
             - Windows：`.msi` / `-setup.exe`
 
