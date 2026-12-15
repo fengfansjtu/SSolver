@@ -35,8 +35,21 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(s) = p.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
 fn absolutize_file(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| {
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| {
         if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -44,24 +57,49 @@ fn absolutize_file(p: &Path) -> PathBuf {
                 .map(|cwd| cwd.join(p))
                 .unwrap_or_else(|_| p.to_path_buf())
         }
-    })
+    });
+    strip_windows_verbatim_prefix(abs)
 }
 
-fn find_executable_in_dir(dir: &Path, candidate: &str) -> Option<PathBuf> {
-    let direct = dir.join(candidate);
-    if direct.is_file() {
-        return Some(absolutize_file(&direct));
+#[cfg(target_os = "windows")]
+fn is_windows_pe_binary(path: &Path) -> bool {
+    use std::io::Read;
+    if !path.is_file() {
+        return false;
     }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    matches!(file.read_exact(&mut magic), Ok(())) && magic == *b"MZ"
+}
+
+fn resolve_candidate_path(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
-    if Path::new(candidate).extension().is_none() {
-        for ext in ["exe", "cmd", "bat"] {
-            let with_ext = dir.join(format!("{candidate}.{ext}"));
+    {
+        if path.extension().is_some() {
+            return path.is_file().then(|| absolutize_file(path));
+        }
+        for ext in ["exe", "cmd", "bat", "com"] {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".");
+            os.push(ext);
+            let with_ext = PathBuf::from(os);
             if with_ext.is_file() {
                 return Some(absolutize_file(&with_ext));
             }
         }
+        is_windows_pe_binary(path).then(|| absolutize_file(path))
     }
-    None
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.is_file().then(|| absolutize_file(path))
+    }
+}
+
+fn find_executable_in_dir(dir: &Path, candidate: &str) -> Option<PathBuf> {
+    resolve_candidate_path(&dir.join(candidate))
 }
 
 /// Resolves a CLI executable path from user config, `PATH`, or common user-local install dirs,
@@ -70,21 +108,8 @@ pub fn resolve_cli_binary(configured: &str, default_name: &str) -> Option<PathBu
     let raw = configured.trim();
     let candidate = if raw.is_empty() { default_name } else { raw };
 
-    let direct = Path::new(candidate);
     if candidate.contains('/') || candidate.contains('\\') {
-        if direct.is_file() {
-            return Some(absolutize_file(direct));
-        }
-        #[cfg(target_os = "windows")]
-        if direct.extension().is_none() {
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = direct.with_extension(ext);
-                if with_ext.is_file() {
-                    return Some(absolutize_file(&with_ext));
-                }
-            }
-        }
-        return None;
+        return resolve_candidate_path(Path::new(candidate));
     }
 
     if let Some(paths) = std::env::var_os("PATH") {
@@ -742,6 +767,86 @@ mod tests {
     fn parse_agy_models_output_rejects_prose_error_messages() {
         let prose = "Please login first\nError: authentication required\n\n";
         assert!(parse_agy_models_output(prose).is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    mod windows_cli_tests {
+        use super::*;
+
+        struct TempWinDir(PathBuf);
+        impl Drop for TempWinDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_temp_dir(tag: &str) -> TempWinDir {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ssolver_win_cli_{}_{}_{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempWinDir(dir)
+        }
+
+        #[test]
+        fn resolve_cli_binary_skips_posix_shim_and_strips_verbatim_prefix() {
+            let dir = make_temp_dir("shim");
+            let posix_shim = dir.0.join("codex");
+            std::fs::write(&posix_shim, "#!/bin/sh\necho posix\n").unwrap();
+
+            // A lone extensionless POSIX shell script is not a valid Win32 binary.
+            assert_eq!(resolve_candidate_path(&posix_shim), None);
+
+            // When `<name>.cmd` sits next to the POSIX shim (standard npm layout), pick `.cmd`
+            // without a `\\?\` verbatim prefix.
+            let cmd_shim = dir.0.join("codex.cmd");
+            std::fs::write(&cmd_shim, "@echo off\necho 1.0\n").unwrap();
+            let resolved = resolve_candidate_path(&posix_shim).expect("resolves .cmd");
+            assert_eq!(resolved.extension().and_then(|e| e.to_str()), Some("cmd"));
+            assert!(
+                !resolved.to_string_lossy().starts_with(r"\\?\"),
+                "unexpected verbatim prefix in {}",
+                resolved.display()
+            );
+
+            // `.exe` takes precedence over `.cmd` when both exist.
+            let exe_bin = dir.0.join("codex.exe");
+            std::fs::write(&exe_bin, b"MZfake-exe").unwrap();
+            let resolved_exe = resolve_candidate_path(&posix_shim).expect("resolves .exe");
+            assert_eq!(
+                resolved_exe.extension().and_then(|e| e.to_str()),
+                Some("exe")
+            );
+        }
+
+        #[tokio::test]
+        async fn configure_command_executes_resolved_cmd_shim() {
+            let dir = make_temp_dir("exec_cmd");
+            std::fs::write(dir.0.join("tool"), "#!/bin/sh\necho bad\n").unwrap();
+            std::fs::write(dir.0.join("tool.cmd"), "@echo off\necho mock-cli 1.0.0\n").unwrap();
+
+            let direct_target = dir.0.join("tool");
+            let resolved =
+                resolve_cli_binary(&direct_target.to_string_lossy(), "tool").expect("cmd shim");
+            let output = configure_command(&resolved, "")
+                .arg("--version")
+                .output()
+                .await
+                .expect("execute .cmd shim");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("mock-cli 1.0.0"),
+                "unexpected stdout: {stdout}"
+            );
+        }
     }
 
     #[cfg(unix)]
