@@ -43,6 +43,7 @@ export interface SolveStatusEvent {
 
 export interface SolveChunkEvent {
   request_id: number;
+  seq: number;
   delta: string;
 }
 

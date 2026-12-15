@@ -51,6 +51,7 @@ export default function App() {
   const [copiedFull, setCopiedFull] = useState(false);
 
   const activeReqIdRef = useRef<number>(0);
+  const lastSeqRef = useRef<number>(0);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
 
@@ -71,45 +72,64 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let unlistenStatus: (() => void) | undefined;
-    let unlistenChunk: (() => void) | undefined;
-    let unlistenQueue: (() => void) | undefined;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    const register = async <T,>(
+      eventName: string,
+      handler: (event: { payload: T }) => void,
+    ) => {
+      const unlisten = await listen<T>(eventName, handler);
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
 
     void (async () => {
-      unlistenStatus = await listen<SolveStatusEvent>("solve-status", (event) => {
-        const p = event.payload;
-        setSolveState(p.state);
-        setScreenshots(p.screenshots || []);
-        setErrorMsg(p.error);
-        if (p.state === "capturing" || p.state === "idle") {
-          setAnswerText("");
-          stickToBottomRef.current = true;
-        }
-        if (p.state === "streaming") {
-          setAnswerText("");
-          setShowSettings(false);
-          stickToBottomRef.current = true;
-        }
-      });
-
-      unlistenChunk = await listen<SolveChunkEvent>("solve-chunk", (event) => {
-        const { request_id, delta } = event.payload;
-        if (request_id !== activeReqIdRef.current) {
-          activeReqIdRef.current = request_id;
-        }
-        setAnswerText((prev) => prev + delta);
-      });
-
-      unlistenQueue = await listen<QueueUpdatedEvent>("queue-updated", (event) => {
-        setScreenshots(event.payload.screenshots || []);
-        setErrorMsg(null);
-      });
+      await Promise.all([
+        register<SolveStatusEvent>("solve-status", (event) => {
+          const p = event.payload;
+          setSolveState(p.state);
+          setScreenshots(p.screenshots || []);
+          setErrorMsg(p.error);
+          if (p.state === "capturing" || p.state === "idle") {
+            lastSeqRef.current = 0;
+            setAnswerText("");
+            stickToBottomRef.current = true;
+          }
+          if (p.state === "streaming") {
+            lastSeqRef.current = 0;
+            setAnswerText("");
+            setShowSettings(false);
+            stickToBottomRef.current = true;
+          }
+        }),
+        register<SolveChunkEvent>("solve-chunk", (event) => {
+          const { request_id, seq, delta } = event.payload;
+          if (request_id !== activeReqIdRef.current) {
+            activeReqIdRef.current = request_id;
+            lastSeqRef.current = 0;
+          }
+          if (seq <= lastSeqRef.current) {
+            return;
+          }
+          lastSeqRef.current = seq;
+          setAnswerText((prev) => prev + delta);
+        }),
+        register<QueueUpdatedEvent>("queue-updated", (event) => {
+          setScreenshots(event.payload.screenshots || []);
+          setErrorMsg(null);
+        }),
+      ]);
     })();
 
     return () => {
-      unlistenStatus?.();
-      unlistenChunk?.();
-      unlistenQueue?.();
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, []);
 

@@ -29,6 +29,7 @@ struct SolveStatusPayload {
 #[derive(Debug, Clone, Serialize)]
 struct SolveChunkPayload {
     request_id: u64,
+    seq: u64,
     delta: String,
 }
 
@@ -145,11 +146,14 @@ async fn run_solve_pipeline(app: AppHandle, screenshots: Vec<CapturedImage>, cfg
     let app_for_task = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let app_for_delta = app_for_task.clone();
+        let mut seq: u64 = 0;
         let res = llm::stream_solve(&cfg, &screenshots, req_id, &counter, move |delta| {
+            seq += 1;
             let _ = app_for_delta.emit(
                 "solve-chunk",
                 SolveChunkPayload {
                     request_id: req_id,
+                    seq,
                     delta,
                 },
             );
