@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for ScreenSolver overlay window",
+  "description": "Default capability for SSolver overlay window",
   "windows": ["main"],
   "permissions": [
     "core:default",

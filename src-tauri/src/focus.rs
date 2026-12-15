@@ -1,6 +1,6 @@
 //! Keeps keyboard focus with whatever the user was looking at when the overlay re-appears after a
 //! capture, so a screenshot never activates the overlay, steals focus from the page being read, or
-//! makes the desktop raise an attention notification ("ScreenSolver is ready", taskbar flash).
+//! makes the desktop raise an attention notification ("SSolver is ready", taskbar flash).
 
 /// Remembers the foreground window before a capture and gives focus back to it afterwards.
 ///

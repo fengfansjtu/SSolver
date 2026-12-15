@@ -305,7 +305,7 @@ fn unique_temp_png_path(tag: &str) -> String {
         .unwrap_or(0);
     let pid = std::process::id();
     std::env::temp_dir()
-        .join(format!("screensolver_{tag}_{pid}_{nanos}.png"))
+        .join(format!("ssolver_{tag}_{pid}_{nanos}.png"))
         .to_string_lossy()
         .to_string()
 }

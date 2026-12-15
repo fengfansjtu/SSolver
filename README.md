@@ -1,4 +1,4 @@
-# ScreenSolver MVP
+# SSolver
 
 基于 **Tauri v2 + Rust + React** 构建的跨平台（**Windows + Linux X11 / Wayland**）置顶浮窗识题助手。
 
@@ -12,12 +12,13 @@
 
 ## 核心特性
 
-- **半透明始终置顶浮窗**：无边框悬浮窗默认开启 Always-on-Top（可随时在标题栏点击「置顶」切换）并支持 **15%–100% 透明度实时调节**（默认 85%），窗口高度随内容自动伸缩，截屏时自动临时隐藏自身并在完成后自动恢复置顶。
+- **半透明始终置顶浮窗**：无边框悬浮窗默认开启 Always-on-Top（可随时在标题栏点击「置顶」切换）并支持 **15%–100% 透明度实时调节**（默认 85%），窗口高度随内容自动伸缩；Windows 10/11 下默认开启 `WDA_EXCLUDEFROMCAPTURE` 截屏/录屏隐身（截屏全程不闪烁，亦可在设置中关闭或自动回退临时隐藏）。
 - **Windows & Linux 双端支持**
   - **Linux X11**：纯 Rust `x11rb` + `randr` 直连 X11 截屏，自动识别鼠标所在显示器，支持多屏。
   - **Linux Wayland**：自动回退 `grim` / `spectacle` / `gnome-screenshot`，并内置本地 HTTP 控制接口（默认 `127.0.0.1:18765`）供系统快捷键通过 `curl` 触发。
   - **Windows**：基于 `xcap` + Win32 `GetCursorPos` 自动截取鼠标所在显示器（或全部显示器拼接）。
-- **无痛处理长题**：支持先按 `Alt+Shift+A` 追加截屏、滚屏后再按 `Alt+Shift+S` 合并发送分析。
+- **无痛处理长题**：先按 `Alt+Shift+S` 截取首屏解题，发现题目还有下文时滚屏按 `Alt+Shift+A`，自动追加后续截图并与前序截图合并重新分析。
+- **直接输入与多轮追问**：底部内置输入窗口，既可直接输入文字题目求解，也可在当前截图或文字解答的基础上继续追问。
 - **双模型后端支持**：
   - **OpenAI 兼容 API**：支持 OpenAI、Gemini（OpenAI 兼容端点）、OpenRouter、OneAPI/NewAPI 中转或本地 Ollama / vLLM 多模态模型。
   - **本机 `agy` CLI（免 API Key）**：直接复用本机已登录的 Antigravity CLI（`agy`）及其 Gemini 模型额度，流式读取截图并输出解答。
@@ -29,8 +30,8 @@
 
 | 快捷键 | 功能 | 说明 |
 | :--- | :--- | :--- |
-| `Alt+Shift+S` | **全屏解题** | 自动隐藏本窗口 → 截取当前显示器 → 识别并输出思路与代码 |
-| `Alt+Shift+A` | **追加截屏** | 暂存当前屏幕截图，适合长题滚屏分段截取 |
+| `Alt+Shift+S` | **全屏解题** | 开启新题：自动隐藏本窗口 → 截取当前显示器 → 识别并输出思路与代码 |
+| `Alt+Shift+A` | **追加后续截图** | 滚屏后追加当前屏截图到本题，自动合并所有截图并立即重新发送分析 |
 | `Alt+Shift+H` | **显示 / 隐藏** | 切换浮窗显示状态（窗口聚焦时按 `Esc` 也可快速隐藏） |
 | `Alt+Shift+T` | **鼠标穿透** | 开 / 关鼠标穿透：开启后浮窗只做透明显示，点击与滚轮直接作用于下方窗口 |
 
@@ -46,7 +47,7 @@ Wayland 桌面安全策略会阻止后台程序直接注册全局快捷键。可
 # 全屏解题
 curl -s "http://127.0.0.1:18765/solve?token=<http_token>"
 
-# 追加截屏（长题拼接）
+# 追加后续截图并自动重新解题（长题拼接）
 curl -s "http://127.0.0.1:18765/append?token=<http_token>"
 
 # 显示 / 隐藏浮窗
@@ -56,7 +57,7 @@ curl -s "http://127.0.0.1:18765/toggle?token=<http_token>"
 curl -s "http://127.0.0.1:18765/click-through?token=<http_token>"
 ```
 
-也可以用请求头传令牌：`curl -s -H "X-ScreenSolver-Token: <http_token>" http://127.0.0.1:18765/solve`。带 `Origin` 头的请求（即来自浏览器网页的请求）一律拒绝。修改端口后需重启应用生效。
+也可以用请求头传令牌：`curl -s -H "X-SSolver-Token: <http_token>" http://127.0.0.1:18765/solve`。带 `Origin` 头的请求（即来自浏览器网页的请求）一律拒绝。修改端口后需重启应用生效。
 
 > Wayland 环境下请按桌面环境安装对应截屏命令之一：`grim`（wlroots / Hyprland / Sway）、`spectacle`（KDE Plasma）或 `gnome-screenshot`（GNOME）。
 
@@ -102,13 +103,15 @@ git push origin v0.1.0
 ## 接口配置说明
 
 打开右上角 **「设置」**，或直接编辑配置文件：
-- Linux: `~/.config/screen-solver-mvp/config.json`
-- Windows: `%APPDATA%\screen-solver-mvp\config.json`
+- Linux: `~/.config/ssolver/config.json`
+- Windows: `%APPDATA%\ssolver\config.json`
+
+旧版本的配置（`screen-solver-mvp/` 或 v0.1.3 的 `ssovler/` 目录）会在启动时自动读取，首次保存设置后写入上面的新位置；旧的 `X-ScreenSolver-Token` / `X-SSovler-Token` 请求头也仍然有效。
 
 如果未在界面中填写 API Key，程序会自动回退读取环境变量 `OPENAI_API_KEY`。
 
 常见配置示例：
-- **本机 `agy` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 agy CLI」，确保终端已登录 `agy login`，即可直接使用 `gemini-4-hydrogen-medium` / `gemini-4-carbon-medium` / `gemini-4-neon-high` 等模型。
+- **本机 `agy` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 agy CLI」，确保终端已登录 `agy login`，即可直接使用 `gemini-4-hydrogen-medium` / `gemini-4-carbon-medium` / `gemini-4-neon-high` 等模型；如本机未开启全局系统代理，可在设置中直接填入 Clash 代理地址（如 `http://127.0.0.1:7897` 或 `http://127.0.0.1:7890`）。
 - **Gemini OpenAI 兼容端点**：Base URL `https://generativelanguage.googleapis.com/v1beta/openai`，Model `gemini-2.5-flash`
 - **OpenAI**：Base URL `https://api.openai.com/v1`，Model `gpt-4o`
 - **OpenRouter**：Base URL `https://openrouter.ai/api/v1`，Model `google/gemini-2.5-flash` 或 `openai/gpt-4o`

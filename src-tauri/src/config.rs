@@ -23,7 +23,7 @@ pub struct AppConfig {
     pub window_opacity: f32,
     /// When true the overlay ignores all mouse input: clicks and scrolling go to the window below.
     pub click_through: bool,
-    /// Shared secret required by the local HTTP control API (`?token=` or `X-ScreenSolver-Token`).
+    /// Shared secret required by the local HTTP control API (`?token=` or `X-SSolver-Token`).
     pub http_token: String,
     /// Model backend provider: `"openai"` (OpenAI-compatible HTTP API) or `"agy_cli"` (local `agy` CLI).
     pub provider: String,
@@ -31,6 +31,11 @@ pub struct AppConfig {
     pub agy_cli_path: String,
     /// Model ID passed to `agy --model`.
     pub agy_model: String,
+    /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `agy` CLI subprocesses.
+    pub agy_proxy: String,
+    /// When true on Windows 10 (2004+) / 11, applies `WDA_EXCLUDEFROMCAPTURE` so screenshots and
+    /// screen recordings ignore the overlay without needing to hide it.
+    pub exclude_from_capture: bool,
 }
 
 impl Default for AppConfig {
@@ -54,6 +59,8 @@ impl Default for AppConfig {
             provider: "openai".to_string(),
             agy_cli_path: "agy".to_string(),
             agy_model: "gemini-4-hydrogen-medium".to_string(),
+            agy_proxy: String::new(),
+            exclude_from_capture: true,
         }
     }
 }
@@ -124,7 +131,25 @@ pub fn generate_token() -> String {
 
 pub fn config_file_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("screen-solver-mvp").join("config.json")
+    base.join("ssolver").join("config.json")
+}
+
+/// Config directories of earlier releases, newest first: v0.1.3 shipped under the misspelled name
+/// "ssovler", and before that the app was "screen-solver-mvp".
+const LEGACY_CONFIG_DIRS: [&str; 2] = ["ssovler", "screen-solver-mvp"];
+
+/// The file to read at startup: the current one if it exists, else the newest legacy one that
+/// does (saves always go to the current path, so the user's settings move over on first save).
+fn startup_config_path(base: &Path) -> PathBuf {
+    let current = base.join("ssolver").join("config.json");
+    if current.exists() {
+        return current;
+    }
+    LEGACY_CONFIG_DIRS
+        .iter()
+        .map(|dir| base.join(dir).join("config.json"))
+        .find(|p| p.exists())
+        .unwrap_or(current)
 }
 
 /// Result of reading the config file at startup.
@@ -139,7 +164,8 @@ pub struct LoadedConfig {
 }
 
 pub fn load_config() -> LoadedConfig {
-    load_config_from(&config_file_path())
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    load_config_from(&startup_config_path(&base))
 }
 
 pub fn load_config_from(path: &Path) -> LoadedConfig {
@@ -340,11 +366,13 @@ mod tests {
         assert_eq!(cfg.provider, "openai");
         assert_eq!(cfg.agy_cli_path, "agy");
         assert_eq!(cfg.agy_model, "gemini-4-hydrogen-medium");
+        assert!(cfg.agy_proxy.is_empty());
+        assert!(cfg.exclude_from_capture);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "screensolver-test-{tag}-{}-{}",
+            "ssolver-test-{tag}-{}-{}",
             std::process::id(),
             generate_token()
         ));
@@ -384,6 +412,26 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_prefers_current_config_then_newest_legacy_dir() {
+        let base = temp_dir("legacy-dirs");
+        let write = |dir: &str| {
+            fs::create_dir_all(base.join(dir)).unwrap();
+            fs::write(base.join(dir).join("config.json"), "{}").unwrap();
+        };
+        assert_eq!(
+            startup_config_path(&base),
+            base.join("ssolver").join("config.json")
+        );
+        write("screen-solver-mvp");
+        assert!(startup_config_path(&base).starts_with(base.join("screen-solver-mvp")));
+        write("ssovler");
+        assert!(startup_config_path(&base).starts_with(base.join("ssovler")));
+        write("ssolver");
+        assert!(startup_config_path(&base).starts_with(base.join("ssolver")));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

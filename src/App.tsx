@@ -11,6 +11,7 @@ import {
   type AppConfig,
   type CapturedImage,
   type ClickThroughEvent,
+  type ConversationTurn,
   type ShotsUpdatedEvent,
   type SessionInfo,
   type SolveChunkEvent,
@@ -37,6 +38,8 @@ const DEFAULT_CONFIG: AppConfig = {
   provider: "openai",
   agy_cli_path: "agy",
   agy_model: "gemini-4-hydrogen-medium",
+  agy_proxy: "",
+  exclude_from_capture: true,
 };
 
 /** Streamed tokens are batched and committed at most this often, so markdown + highlighting
@@ -68,6 +71,7 @@ const NO_DRAG_SELECTOR = [
   ".reasoning-block",
   ".banner-error span",
   ".cli-box",
+  ".composer",
   "[data-no-drag]",
 ].join(",");
 
@@ -112,10 +116,13 @@ function applyNativeOpacity(alpha: number) {
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [draftConfig, setDraftConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
   const [solveState, setSolveState] = useState<SolveState>("idle");
   const [solvedShots, setSolvedShots] = useState<CapturedImage[]>([]);
-  const [pendingShots, setPendingShots] = useState<CapturedImage[]>([]);
+  const [historyTurns, setHistoryTurns] = useState<ConversationTurn[]>([]);
+  const [activeUserText, setActiveUserText] = useState<string | null>(null);
+  const [composerText, setComposerText] = useState("");
   const shotsVersionRef = useRef(0);
   const [answerText, setAnswerText] = useState("");
   const [reasoningText, setReasoningText] = useState("");
@@ -135,6 +142,8 @@ export default function App() {
   const bannerAreaRef = useRef<HTMLDivElement | null>(null);
   const shotStripRef = useRef<HTMLDivElement | null>(null);
   const contentInnerRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSentHeightRef = useRef<number>(0);
   const lastSavedOpacityRef = useRef<number>(0.85);
   const resizeTimerRef = useRef<number | null>(null);
@@ -155,6 +164,7 @@ export default function App() {
         setConfig(cfg);
         setDraftConfig(cfg);
         setSessionInfo(info);
+        setConfigLoaded(true);
       } catch (err) {
         setErrorMsg(`初始化读取配置失败: ${String(err)}`);
       }
@@ -253,12 +263,12 @@ export default function App() {
         }),
         register<ShotsUpdatedEvent>("shots-updated", (event) => {
           const p = event.payload;
-          // A snapshot older than one already shown (e.g. a late append after clear): drop it.
+          // A snapshot older than one already shown (e.g. a late event after clear): drop it.
           if (p.version <= shotsVersionRef.current) return;
           shotsVersionRef.current = p.version;
           setSolvedShots(p.solved || []);
-          setPendingShots(p.pending || []);
-          if (p.error) setErrorMsg(p.error);
+          setHistoryTurns(p.history || []);
+          setActiveUserText(p.active_user_text ?? null);
         }),
       ]);
     })();
@@ -279,14 +289,15 @@ export default function App() {
     const el = scrollContainerRef.current;
     if (!el || !stickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [answerText, reasoningText]);
+  }, [answerText, reasoningText, historyTurns.length, activeUserText]);
 
   useEffect(() => {
+    if (!configLoaded) return;
     const activeOpacity = showSettings
       ? draftConfig.window_opacity
       : config.window_opacity;
     applyNativeOpacity(activeOpacity);
-  }, [config.window_opacity, draftConfig.window_opacity, showSettings]);
+  }, [configLoaded, config.window_opacity, draftConfig.window_opacity, showSettings]);
 
   const scheduleAutoResize = useMemo(() => {
     return () => {
@@ -299,12 +310,13 @@ export default function App() {
           const headerH = headerRef.current?.offsetHeight ?? 44;
           const bannerH = bannerAreaRef.current?.offsetHeight ?? 0;
           const shotStripH = shotStripRef.current?.offsetHeight ?? 0;
+          const composerH = composerRef.current?.offsetHeight ?? 0;
           const contentH = contentInnerRef.current?.scrollHeight ?? 160;
           const availH = window.screen?.availHeight || 900;
           const maxAutoH = Math.max(240, Math.min(820, Math.floor(availH * 0.8)));
           const desired = Math.min(
             maxAutoH,
-            Math.max(150, Math.ceil(headerH + bannerH + shotStripH + contentH + 28)),
+            Math.max(150, Math.ceil(headerH + bannerH + shotStripH + composerH + contentH + 28)),
           );
           if (Math.abs(desired - lastSentHeightRef.current) >= 6) {
             lastSentHeightRef.current = desired;
@@ -340,7 +352,9 @@ export default function App() {
     answerText,
     reasoningText,
     solvedShots.length,
-    pendingShots.length,
+    historyTurns.length,
+    activeUserText,
+    composerText,
     errorMsg,
     solveState,
     sessionInfo,
@@ -357,7 +371,13 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       if (e.key === "Escape") {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active === composerInputRef.current) {
+          active.blur();
+          return;
+        }
         if (showSettings) {
           applyNativeOpacity(config.window_opacity);
           setShowSettings(false);
@@ -370,6 +390,10 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [showSettings, config.window_opacity]);
 
+  const historyRenderedHtml = useMemo(
+    () => historyTurns.map((turn) => renderMarkdown(turn.answer)),
+    [historyTurns],
+  );
   const renderedHtml = useMemo(
     () => renderMarkdown(answerText, solveState === "streaming"),
     [answerText, solveState],
@@ -501,6 +525,7 @@ export default function App() {
     try {
       const list = await invoke<AgyModelInfo[]>("list_agy_models", {
         agyCliPath: draftConfig.agy_cli_path,
+        agyProxy: draftConfig.agy_proxy,
       });
       if (list.length > 0) {
         setAgyModels(list);
@@ -526,14 +551,45 @@ export default function App() {
     }
   };
 
+  const hasConversation =
+    historyTurns.length > 0 ||
+    activeUserText !== null ||
+    Boolean(answerText || reasoningText) ||
+    solvedShots.length > 0 ||
+    solveState === "streaming";
+
   const handleCopyFull = async () => {
-    if (!answerText) return;
+    const parts: string[] = [];
+    for (const turn of historyTurns) {
+      if (turn.user_text) parts.push(`【提问】\n${turn.user_text}`);
+      if (turn.answer) parts.push(turn.answer);
+    }
+    if (activeUserText) parts.push(`【提问】\n${activeUserText}`);
+    if (answerText) parts.push(answerText);
+    const fullText = parts.join("\n\n---\n\n");
+    if (!fullText) return;
     try {
-      await navigator.clipboard.writeText(answerText);
+      await navigator.clipboard.writeText(fullText);
       setCopiedFull(true);
       setTimeout(() => setCopiedFull(false), 1500);
     } catch (err) {
       setErrorMsg(`复制失败: ${String(err)}`);
+    }
+  };
+
+  const handleSubmitComposer = async (followUp: boolean) => {
+    const text = composerText.trim();
+    if (!text || solveState === "capturing") return;
+    setComposerText("");
+    if (composerInputRef.current) {
+      composerInputRef.current.style.height = "auto";
+    }
+    stickToBottomRef.current = true;
+    setErrorMsg(null);
+    try {
+      await invoke("submit_text_prompt", { text, followUp });
+    } catch (err) {
+      setErrorMsg(`发送失败: ${String(err)}`);
     }
   };
 
@@ -574,7 +630,7 @@ export default function App() {
         <div className="titlebar-row-top">
           <div className="titlebar-left">
             <span className={`status-dot ${solveState}`} />
-            <span className="brand">ScreenSolver</span>
+            <span className="brand">SSolver</span>
             <span className="status-text">{STATUS_LABELS[solveState]}</span>
           </div>
 
@@ -636,8 +692,8 @@ export default function App() {
               type="button"
               className="btn"
               onClick={() => void invoke("append_capture")}
-              disabled={isBusy}
-              title={`追加当前屏截图，用于长题滚屏拼接 (${config.hotkey_append})`}
+              disabled={solveState === "capturing"}
+              title={`追加当前屏截图到本题并自动重新解题 (${config.hotkey_append})`}
             >
               +追加
             </button>
@@ -726,29 +782,14 @@ export default function App() {
       </div>
 
       {/* Screenshot Queue Strip */}
-      {(solvedShots.length > 0 || pendingShots.length > 0) && !showSettings && (
+      {solvedShots.length > 0 && !showSettings && (
         <div className="shot-strip" ref={shotStripRef}>
           <div className="shot-thumbs">
             {solvedShots.map((shot, idx) => (
               <div className="shot-chip" key={`solved-${idx}`} title="当前题目已发送的截图">
                 <img src={shot.data_url} alt={`当前题截图 ${idx + 1}`} draggable={false} />
                 <div className="shot-meta">
-                  <div>当前 #{idx + 1}</div>
-                  <div>
-                    {shot.width}×{shot.height}
-                  </div>
-                </div>
-              </div>
-            ))}
-            {pendingShots.map((shot, idx) => (
-              <div
-                className="shot-chip shot-chip-pending"
-                key={`pending-${idx}`}
-                title="已追加、尚未发送的截图：点「发送追加」或再按解题快捷键时一起发送"
-              >
-                <img src={shot.data_url} alt={`待发送截图 ${idx + 1}`} draggable={false} />
-                <div className="shot-meta">
-                  <div>待发送 #{idx + 1}</div>
+                  <div>截图 #{idx + 1}</div>
                   <div>
                     {shot.width}×{shot.height}
                   </div>
@@ -757,17 +798,6 @@ export default function App() {
             ))}
           </div>
           <div className="shot-actions">
-            {pendingShots.length > 0 && solveState !== "streaming" && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={solveState === "capturing"}
-                onClick={() => void invoke("solve_pending")}
-                title="把已追加的截图作为新题目发送（不再额外截屏）"
-              >
-                发送追加 ({pendingShots.length})
-              </button>
-            )}
             {solveState === "streaming" ? (
               <button
                 type="button"
@@ -776,16 +806,16 @@ export default function App() {
               >
                 停止生成
               </button>
-            ) : solvedShots.length > 0 ? (
+            ) : (
               <button
                 type="button"
                 className="btn"
                 onClick={() => void invoke("regenerate_with_language", { language: config.language })}
-                title={`使用 ${config.language} 重新分析当前题目的截图（不含待发送的追加截图）`}
+                title={`使用 ${config.language} 重新分析当前题目的全部截图`}
               >
                 重生成
               </button>
-            ) : null}
+            )}
             <button
               type="button"
               className="btn"
@@ -850,6 +880,52 @@ export default function App() {
                       {loadingAgyModels ? "刷新中..." : "刷新列表"}
                     </button>
                   </div>
+                </div>
+
+                <div className="form-group">
+                  <label>代理地址（可选，如 Clash 代理接口）</label>
+                  <div className="input-with-btn">
+                    <input
+                      type="text"
+                      value={draftConfig.agy_proxy}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, agy_proxy: e.target.value })
+                      }
+                      placeholder="http://127.0.0.1:7897（留空则沿用系统环境）"
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        setDraftConfig({ ...draftConfig, agy_proxy: "http://127.0.0.1:7897" })
+                      }
+                      title="填入 Clash Verge / 默认混合端口 7897"
+                    >
+                      7897
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        setDraftConfig({ ...draftConfig, agy_proxy: "http://127.0.0.1:7890" })
+                      }
+                      title="填入 Clash 经典默认端口 7890"
+                    >
+                      7890
+                    </button>
+                    {draftConfig.agy_proxy && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setDraftConfig({ ...draftConfig, agy_proxy: "" })}
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                  <span className="field-hint">
+                    支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
+                  </span>
                 </div>
 
                 <div className="form-row">
@@ -995,7 +1071,7 @@ export default function App() {
                 />
               </div>
               <div className="form-group">
-                <label>追加截屏快捷键（长题拼接）</label>
+                <label>追加截屏快捷键（追加并自动解题）</label>
                 <input
                   type="text"
                   value={draftConfig.hotkey_append}
@@ -1075,6 +1151,19 @@ export default function App() {
                   />
                   <span>鼠标穿透（保存后浮窗不再响应鼠标，用 {draftConfig.hotkey_click_through || "快捷键"} 关闭）</span>
                 </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftConfig.exclude_from_capture}
+                    onChange={(e) =>
+                      setDraftConfig({
+                        ...draftConfig,
+                        exclude_from_capture: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>截屏/录屏隐身（Windows 下排除捕获且截屏不闪烁，不支持时自动回退临时隐藏）</span>
+                </label>
               </div>
             </div>
 
@@ -1146,7 +1235,7 @@ export default function App() {
               ))}
             </div>
           </div>
-        ) : answerText || reasoningText ? (
+        ) : hasConversation ? (
           <div>
             <div className="answer-toolbar">
               <span className="answer-badge">
@@ -1155,14 +1244,72 @@ export default function App() {
                   : `API · ${config.model}`}{" "}
                 · 默认语言：{config.language}
               </span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleCopyFull()}
-              >
-                {copiedFull ? "已复制全文 ✓" : "复制全文"}
-              </button>
+              <div className="answer-toolbar-actions">
+                {solvedShots.length === 0 && (
+                  <>
+                    {solveState === "streaming" ? (
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => void invoke("stop_generation")}
+                      >
+                        停止生成
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void invoke("regenerate_with_language", { language: config.language })
+                        }
+                        title={`使用 ${config.language} 重新回答当前问题`}
+                      >
+                        重生成
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void invoke("clear_session")}
+                    >
+                      清空
+                    </button>
+                  </>
+                )}
+                {(answerText || historyTurns.some((t) => Boolean(t.answer))) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleCopyFull()}
+                  >
+                    {copiedFull ? "已复制全文 ✓" : "复制全文"}
+                  </button>
+                )}
+              </div>
             </div>
+            {historyTurns.map((turn, idx) => (
+              <div className="history-turn" key={`turn-${idx}`}>
+                {turn.user_text && (
+                  <div className="user-question-bubble">{turn.user_text}</div>
+                )}
+                {turn.reasoning && (
+                  <details className="reasoning-block">
+                    <summary>思考过程（{turn.reasoning.length} 字）</summary>
+                    <pre>{turn.reasoning}</pre>
+                  </details>
+                )}
+                {turn.answer && (
+                  <div
+                    className="markdown-body"
+                    dangerouslySetInnerHTML={{ __html: historyRenderedHtml[idx] ?? "" }}
+                    onClick={(e) => void handleMarkdownClick(e)}
+                  />
+                )}
+              </div>
+            ))}
+            {activeUserText && (
+              <div className="user-question-bubble">{activeUserText}</div>
+            )}
             {reasoningText && (
               <details className="reasoning-block" open={!answerText}>
                 <summary>
@@ -1171,20 +1318,24 @@ export default function App() {
                 <pre>{reasoningText}</pre>
               </details>
             )}
-            <div
-              className="markdown-body"
-              dangerouslySetInnerHTML={{ __html: renderedHtml }}
-              onClick={(e) => void handleMarkdownClick(e)}
-            />
-          </div>
-        ) : solveState === "streaming" ? (
-          <div className="streaming-placeholder">
-            <span className="status-dot streaming" />
-            <span>
-              {config.provider === "agy_cli"
-                ? `正在通过本机 agy CLI (${config.agy_model}) 读取截图并推理…`
-                : `正在等待模型 (${config.model}) 响应…`}
-            </span>
+            {answerText ? (
+              <div
+                className="markdown-body"
+                dangerouslySetInnerHTML={{ __html: renderedHtml }}
+                onClick={(e) => void handleMarkdownClick(e)}
+              />
+            ) : solveState === "streaming" ? (
+              <div className="streaming-placeholder">
+                <span className="status-dot streaming" />
+                <span>
+                  {config.provider === "agy_cli"
+                    ? solvedShots.length > 0
+                      ? `正在通过本机 agy CLI (${config.agy_model}) 读取截图并推理…`
+                      : `正在通过本机 agy CLI (${config.agy_model}) 推理…`
+                    : `正在等待模型 (${config.model}) 响应…`}
+                </span>
+              </div>
+            ) : null}
           </div>
         ) : (
           <div className="welcome-card">
@@ -1196,10 +1347,10 @@ export default function App() {
 
             <div className="shortcut-grid">
               <kbd>{config.hotkey_solve}</kbd>
-              <span>一键隐藏浮窗 → 截取当前屏 → 识别并输出思路与代码</span>
+              <span>开启新题：隐藏浮窗 → 截取当前屏 → 识别并输出思路与代码</span>
 
               <kbd>{config.hotkey_append}</kbd>
-              <span>长题分屏追加截图（滚屏后多按一次再按 {config.hotkey_solve}）</span>
+              <span>追加后续截图：滚屏后自动合并本题已有截图并立即重新解题</span>
 
               <kbd>{config.hotkey_toggle}</kbd>
               <span>显示 / 隐藏悬浮窗（窗内按 Esc 也可快速隐藏）</span>
@@ -1238,6 +1389,60 @@ export default function App() {
         )}
         </div>
       </main>
+
+      {!showSettings && (
+        <div className="composer" ref={composerRef}>
+          <textarea
+            ref={composerInputRef}
+            className="composer-input"
+            rows={1}
+            value={composerText}
+            placeholder={
+              hasConversation
+                ? "继续追问上一个回答，或输入新题（Enter 追问，Shift+Enter 换行）"
+                : "直接输入题目或问题（Enter 发送，Shift+Enter 换行）"
+            }
+            onChange={(e) => {
+              setComposerText(e.target.value);
+              const el = e.currentTarget;
+              el.style.height = "auto";
+              el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSubmitComposer(hasConversation);
+              }
+            }}
+          />
+          <div className="composer-actions">
+            {hasConversation && (
+              <button
+                type="button"
+                className="btn"
+                disabled={!composerText.trim() || solveState === "capturing"}
+                onClick={() => void handleSubmitComposer(false)}
+                title="清空当前截图与对话上下文，作为一道新题发送"
+              >
+                作为新题
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!composerText.trim() || solveState === "capturing"}
+              onClick={() => void handleSubmitComposer(hasConversation)}
+              title={
+                hasConversation
+                  ? "保留当前截图与历史回答上下文继续追问"
+                  : "直接发送文字题目给模型解答"
+              }
+            >
+              {hasConversation ? "继续追问" : "发送提问"}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

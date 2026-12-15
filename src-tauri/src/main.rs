@@ -6,5 +6,5 @@ fn main() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    screen_solver_mvp_lib::run();
+    ssolver_lib::run();
 }

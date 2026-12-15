@@ -10,7 +10,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub const TOKEN_HEADER: &str = "x-screensolver-token";
+pub const TOKEN_HEADER: &str = "x-ssolver-token";
+/// Header names of earlier releases ("SSovler" v0.1.3, "ScreenSolver" before), still accepted so
+/// existing shortcut scripts keep working.
+const LEGACY_TOKEN_HEADERS: [&str; 2] = ["x-ssovler-token", "x-screensolver-token"];
 
 pub trait ActionDispatcher: Send + Sync + 'static {
     fn trigger_solve(&self);
@@ -54,7 +57,10 @@ fn token_from_query(query: Option<&str>) -> Option<&str> {
 }
 
 fn token_from_headers(headers: &HeaderMap) -> Option<&str> {
-    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok())
+    headers
+        .get(TOKEN_HEADER)
+        .or_else(|| LEGACY_TOKEN_HEADERS.iter().find_map(|h| headers.get(*h)))
+        .and_then(|v| v.to_str().ok())
 }
 
 /// Constant-time comparison so the token cannot be probed byte by byte.
@@ -85,7 +91,7 @@ async fn require_token(State(state): State<HttpState>, req: Request, next: Next)
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "ok": false,
-                "error": "missing or invalid token: pass ?token=<http_token> or the X-ScreenSolver-Token header (see the settings panel)"
+                "error": "missing or invalid token: pass ?token=<http_token> or the X-SSolver-Token header (see the settings panel)"
             })),
         )
             .into_response();
@@ -136,13 +142,13 @@ pub fn spawn_http_server(state: HttpState) {
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[ScreenSolver] Failed to bind local HTTP API on {addr}: {e}");
+                eprintln!("[SSolver] Failed to bind local HTTP API on {addr}: {e}");
                 return;
             }
         };
         let app = build_router(state);
         if let Err(e) = axum::serve(listener, app).await {
-            eprintln!("[ScreenSolver] Local HTTP API server error: {e}");
+            eprintln!("[SSolver] Local HTTP API server error: {e}");
         }
     });
 }
@@ -251,7 +257,21 @@ mod tests {
             status_of(router_with(d.clone()), via_header).await,
             StatusCode::OK
         );
-        assert_eq!(d.solves.load(Ordering::SeqCst), 2);
+
+        for legacy in LEGACY_TOKEN_HEADERS {
+            let via_legacy_header = Request::builder()
+                .method("POST")
+                .uri("/solve")
+                .header(legacy, TOKEN)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                status_of(router_with(d.clone()), via_legacy_header).await,
+                StatusCode::OK,
+                "{legacy}"
+            );
+        }
+        assert_eq!(d.solves.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
