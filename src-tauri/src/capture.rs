@@ -3,7 +3,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, RgbImage};
+use image::DynamicImage;
+#[cfg(any(target_os = "linux", test))]
+use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 
@@ -158,11 +160,10 @@ fn capture_linux_x11(capture_mode: &str) -> Result<(DynamicImage, String)> {
         .reply()
         .context("X11 get_image reply failed")?;
 
-    let visual: Option<&Visualtype> = screen.allowed_depths.iter().find_map(|d| {
-        d.visuals
-            .iter()
-            .find(|v| v.visual_id == screen.root_visual)
-    });
+    let visual: Option<&Visualtype> = screen
+        .allowed_depths
+        .iter()
+        .find_map(|d| d.visuals.iter().find(|v| v.visual_id == screen.root_visual));
 
     let (r_mask, g_mask, b_mask) = visual
         .map(|v| (v.red_mask, v.green_mask, v.blue_mask))
@@ -283,14 +284,21 @@ fn run_cli_capture_candidates(
             Ok(out) => {
                 let _ = std::fs::remove_file(tmp_path);
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                errors.push(format!("{cmd}: exit {:?} ({})", out.status.code(), stderr.trim()));
+                errors.push(format!(
+                    "{cmd}: exit {:?} ({})",
+                    out.status.code(),
+                    stderr.trim()
+                ));
             }
             Err(e) => {
                 errors.push(format!("{cmd}: {e}"));
             }
         }
     }
-    Err(anyhow!("No screenshot CLI succeeded: {}", errors.join("; ")))
+    Err(anyhow!(
+        "No screenshot CLI succeeded: {}",
+        errors.join("; ")
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -300,39 +308,69 @@ fn capture_platform_image(capture_mode: &str) -> Result<(DynamicImage, String)> 
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     use xcap::Monitor;
 
-    let monitors = Monitor::all().context("Failed to enumerate Windows monitors")?;
+    /// xcap 0.8 returns `XCapResult` from every geometry getter; read them once up front so a
+    /// monitor whose geometry cannot be queried is skipped instead of failing the whole capture.
+    struct MonitorGeom {
+        monitor: Monitor,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        primary: bool,
+    }
+
+    fn rgba_from_capture(cap: xcap::image::RgbaImage) -> Result<RgbaImage> {
+        let (w, h) = (cap.width(), cap.height());
+        RgbaImage::from_raw(w, h, cap.into_raw())
+            .ok_or_else(|| anyhow!("Invalid RGBA buffer dimensions"))
+    }
+
+    let monitors: Vec<MonitorGeom> = Monitor::all()
+        .context("Failed to enumerate Windows monitors")?
+        .into_iter()
+        .filter_map(|m| {
+            Some(MonitorGeom {
+                x: m.x().ok()?,
+                y: m.y().ok()?,
+                width: m.width().ok()?,
+                height: m.height().ok()?,
+                primary: m.is_primary().unwrap_or(false),
+                monitor: m,
+            })
+        })
+        .collect();
     if monitors.is_empty() {
         return Err(anyhow!("No monitors detected"));
     }
 
     if capture_mode == "all_monitors" && monitors.len() > 1 {
-        let min_x = monitors.iter().map(|m| m.x()).min().unwrap_or(0);
-        let min_y = monitors.iter().map(|m| m.y()).min().unwrap_or(0);
+        let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+        let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
         let max_x = monitors
             .iter()
-            .map(|m| m.x() + m.width() as i32)
+            .map(|m| m.x + m.width as i32)
             .max()
             .unwrap_or(0);
         let max_y = monitors
             .iter()
-            .map(|m| m.y() + m.height() as i32)
+            .map(|m| m.y + m.height as i32)
             .max()
             .unwrap_or(0);
         let canvas_w = (max_x - min_x).max(1) as u32;
         let canvas_h = (max_y - min_y).max(1) as u32;
         let mut canvas = RgbaImage::new(canvas_w, canvas_h);
 
-        for mon in &monitors {
-            let cap = mon.capture_image().context("Failed to capture monitor")?;
-            let (w, h) = (cap.width(), cap.height());
-            let raw = cap.into_raw();
-            let sub = RgbaImage::from_raw(w, h, raw)
-                .ok_or_else(|| anyhow!("Invalid RGBA buffer dimensions"))?;
+        for m in &monitors {
+            let cap = m
+                .monitor
+                .capture_image()
+                .context("Failed to capture monitor")?;
+            let sub = rgba_from_capture(cap)?;
             imageops::overlay(
                 &mut canvas,
                 &sub,
-                (mon.x() - min_x) as i64,
-                (mon.y() - min_y) as i64,
+                (m.x - min_x) as i64,
+                (m.y - min_y) as i64,
             );
         }
         let label = format!("All Monitors ({canvas_w}x{canvas_h})");
@@ -341,29 +379,27 @@ fn capture_platform_image(capture_mode: &str) -> Result<(DynamicImage, String)> 
 
     let mut pt = POINT { x: 0, y: 0 };
     let has_cursor = unsafe { GetCursorPos(&mut pt) != 0 };
+    let under_cursor = |m: &&MonitorGeom| {
+        pt.x >= m.x && pt.x < m.x + m.width as i32 && pt.y >= m.y && pt.y < m.y + m.height as i32
+    };
 
-    let chosen = if has_cursor {
-        Monitor::from_point(pt.x, pt.y)
-            .ok()
-            .or_else(|| monitors.iter().find(|m| m.is_primary()).cloned())
-            .or_else(|| monitors.into_iter().next())
-    } else {
-        monitors
-            .iter()
-            .find(|m| m.is_primary())
-            .cloned()
-            .or_else(|| monitors.into_iter().next())
-    }
-    .ok_or_else(|| anyhow!("No monitor available to capture"))?;
+    let chosen = monitors
+        .iter()
+        .find(|m| has_cursor && under_cursor(m))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+        .ok_or_else(|| anyhow!("No monitor available to capture"))?;
 
     let cap = chosen
+        .monitor
         .capture_image()
         .context("Failed to capture target Windows monitor")?;
-    let (w, h) = (cap.width(), cap.height());
-    let raw = cap.into_raw();
-    let rgba =
-        RgbaImage::from_raw(w, h, raw).ok_or_else(|| anyhow!("Invalid RGBA buffer dimensions"))?;
-    let name = chosen.name().to_string();
+    let rgba = rgba_from_capture(cap)?;
+    let (w, h) = (rgba.width(), rgba.height());
+    let name = chosen
+        .monitor
+        .name()
+        .unwrap_or_else(|_| "Monitor".to_string());
     let label = format!("{name} ({w}x{h})");
     Ok((DynamicImage::ImageRgba8(rgba), label))
 }

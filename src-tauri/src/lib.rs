@@ -1,12 +1,14 @@
+pub mod agy;
 pub mod capture;
 pub mod config;
+pub mod focus;
 pub mod http_api;
 pub mod llm;
 
 use capture::CapturedImage;
 use config::{
-    config_file_path, detect_desktop_env, detect_session_type, load_config, save_config,
-    AppConfig, SessionInfo,
+    config_file_path, detect_desktop_env, detect_session_type, load_config, save_config, AppConfig,
+    LoadedConfig, SessionInfo,
 };
 use http_api::{spawn_http_server, ActionDispatcher, HttpState};
 use serde::Serialize;
@@ -18,8 +20,11 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{Mutex, RwLock};
 
+/// Every status carries the request it belongs to. Request ids only grow, so the UI simply drops
+/// anything older than the newest id it has seen (late chunks of an aborted/cleared request).
 #[derive(Debug, Clone, Serialize)]
 struct SolveStatusPayload {
+    request_id: u64,
     state: String,
     screenshots: Vec<CapturedImage>,
     language: String,
@@ -42,13 +47,21 @@ struct ClickThroughPayload {
 
 #[derive(Debug, Clone, Serialize)]
 struct QueueUpdatedPayload {
+    /// The pending (not yet solved) screenshot queue.
     screenshots: Vec<CapturedImage>,
+    error: Option<String>,
 }
 
 pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
-    pub screenshots: Arc<RwLock<Vec<CapturedImage>>>,
-    pub last_solved: Arc<AtomicBool>,
+    /// Screenshots queued with "append" that have not been sent to the model yet.
+    pub pending_shots: Mutex<Vec<CapturedImage>>,
+    /// Screenshots of the most recent solve; regenerate / language switch reuse them.
+    /// Kept apart from `pending_shots` so a solve started while another is still streaming never
+    /// drags the previous question's screenshots into the new request.
+    pub solved_shots: Mutex<Vec<CapturedImage>>,
+    /// Bumped by "clear" so an append capture that finishes afterwards is discarded.
+    pub clear_epoch: AtomicU64,
     /// Set while the overlay is hidden for a screen grab; a second trigger in that window would
     /// re-show the overlay mid-capture (and get it into the screenshot), so it is ignored.
     pub capturing: Arc<AtomicBool>,
@@ -62,6 +75,46 @@ pub struct AppState {
     /// Serializes `refresh_transparency` so two overlapping 1px resize nudges cannot leave the
     /// window permanently 1px taller.
     pub repaint_lock: Mutex<()>,
+    /// Startup problem with the config file (unreadable / partly invalid), shown in the UI.
+    pub config_warning: std::sync::Mutex<Option<String>>,
+    /// False while an unreadable config file must not be overwritten by implicit saves.
+    pub config_persist: AtomicBool,
+}
+
+/// The single write path for the config: mutate under the write lock and save before releasing
+/// it, so concurrent opacity / always-on-top / language changes cannot overwrite each other.
+async fn update_config<F>(state: &AppState, mutate: F) -> Result<AppConfig, String>
+where
+    F: FnOnce(&mut AppConfig),
+{
+    let mut guard = state.config.write().await;
+    let mut next = guard.clone();
+    mutate(&mut next);
+    if state.config_persist.load(Ordering::SeqCst) {
+        save_config(&next).map_err(|e| format!("保存配置失败：{e:#}"))?;
+    }
+    *guard = next.clone();
+    Ok(next)
+}
+
+fn emit_status(
+    app: &AppHandle,
+    request_id: u64,
+    state: &str,
+    screenshots: Vec<CapturedImage>,
+    language: &str,
+    error: Option<String>,
+) {
+    let _ = app.emit(
+        "solve-status",
+        SolveStatusPayload {
+            request_id,
+            state: state.to_string(),
+            screenshots,
+            language: language.to_string(),
+            error,
+        },
+    );
 }
 
 /// Hides the overlay, remembering its current position for the next `show_overlay`.
@@ -77,35 +130,73 @@ fn hide_overlay(app: &AppHandle, win: &WebviewWindow) {
     let _ = win.hide();
 }
 
+/// How the overlay should come back when it is shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShowMode {
+    /// The user asked to see it (toggle hotkey / HTTP): bring it up and give it keyboard focus.
+    Activate,
+    /// Re-shown after a capture: appear on top but leave focus where the user was, so the
+    /// screenshot does not pull focus away from the page or trigger an attention notification.
+    Passive,
+}
+
+/// How long the overlay stays non-focusable after a passive show: long enough for the window
+/// manager to finish mapping it without activating it, short enough that a deliberate click on
+/// the overlay right afterwards still focuses it.
+const PASSIVE_SHOW_NOFOCUS: Duration = Duration::from_millis(400);
+
 /// Shows the overlay at the position it had when it was hidden (or wherever the user dragged it).
-fn show_overlay(app: &AppHandle, win: &WebviewWindow, always_on_top: bool, click_through: bool) {
+fn show_overlay(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    always_on_top: bool,
+    click_through: bool,
+    mode: ShowMode,
+) {
     let saved = app
         .state::<AppState>()
         .last_position
         .lock()
         .ok()
         .and_then(|slot| *slot);
+    if mode == ShowMode::Passive {
+        // Non-focusable while it is mapped: X11 window managers (GNOME/Mutter) then neither focus
+        // it nor flag it "ready"/demanding attention, and on Windows the window gets
+        // WS_EX_NOACTIVATE so showing it does not activate it.
+        let _ = win.set_focusable(false);
+    }
     let _ = win.show();
-    let _ = win.unminimize();
+    // On GTK, deiconify is also what lets an explicit show actually take focus; a passive show
+    // only needs it when the window really was minimized.
+    if mode == ShowMode::Activate || win.is_minimized().unwrap_or(false) {
+        let _ = win.unminimize();
+    }
     if let Some(pos) = saved {
         let _ = win.set_position(pos);
     }
     let _ = win.set_always_on_top(always_on_top);
     // Re-applied on every show: the X11 input shape is not guaranteed to survive unmap/map.
     let _ = win.set_ignore_cursor_events(click_through);
-    if !click_through {
-        let _ = win.set_focus();
+    match mode {
+        ShowMode::Activate => {
+            if !click_through {
+                let _ = win.set_focus();
+            }
+        }
+        ShowMode::Passive => {
+            let win = win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(PASSIVE_SHOW_NOFOCUS).await;
+                let _ = win.set_focusable(true);
+            });
+        }
     }
 }
 
 /// Turns mouse click-through on/off, persists it and tells the UI.
 async fn set_click_through_state(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
-    {
-        let mut cfg = state.config.write().await;
-        cfg.click_through = enabled;
-        save_config(&cfg).map_err(|e| format!("{e:#}"))?;
-    }
+    update_config(&state, |c| c.click_through = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_ignore_cursor_events(enabled)
             .map_err(|e| format!("设置鼠标穿透失败: {e}"))?;
@@ -179,12 +270,18 @@ fn try_begin_capture(state: &AppState) -> Option<CaptureGuard> {
     }
 }
 
-/// Invalidates the in-flight request (its stream loop checks the counter) and aborts its task.
-async fn cancel_active_generation(state: &AppState) {
-    state.request_counter.fetch_add(1, Ordering::SeqCst);
+/// Starts a new request: every earlier request becomes stale (its stream loop stops and the UI
+/// ignores its events) and the in-flight generation task is aborted. Returns the new id.
+async fn begin_request(state: &AppState) -> u64 {
+    let id = state.request_counter.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(handle) = state.active_task.lock().await.take() {
         handle.abort();
     }
+    id
+}
+
+fn is_current_request(state: &AppState, id: u64) -> bool {
+    state.request_counter.load(Ordering::SeqCst) == id
 }
 
 fn wayland_hint(cfg: &AppConfig) -> String {
@@ -199,6 +296,7 @@ async fn capture_with_hidden_overlay(
     cfg: &AppConfig,
 ) -> anyhow::Result<CapturedImage> {
     let main_win = app.get_webview_window("main");
+    let foreground = focus::ForegroundGuard::capture();
     let was_visible = main_win
         .as_ref()
         .and_then(|w| w.is_visible().ok())
@@ -218,7 +316,14 @@ async fn capture_with_hidden_overlay(
         .map_err(|e| anyhow::anyhow!("Capture task panicked: {e}"));
 
     if let Some(w) = &main_win {
-        show_overlay(app, w, cfg.always_on_top, cfg.click_through);
+        show_overlay(
+            app,
+            w,
+            cfg.always_on_top,
+            cfg.click_through,
+            ShowMode::Passive,
+        );
+        foreground.restore();
     }
 
     match capture_res {
@@ -228,25 +333,31 @@ async fn capture_with_hidden_overlay(
     }
 }
 
-async fn run_solve_pipeline(app: AppHandle, screenshots: Vec<CapturedImage>, cfg: AppConfig) {
+async fn run_solve_pipeline(
+    app: AppHandle,
+    screenshots: Vec<CapturedImage>,
+    cfg: AppConfig,
+    req_id: u64,
+) {
     let state = app.state::<AppState>();
-    // Hold the task slot for the whole abort -> spawn -> store sequence. Releasing it in between
-    // let two concurrent solves both see an empty slot, and one task's handle was then
+    // Hold the task slot for the whole check -> abort -> spawn -> store sequence. Releasing it in
+    // between let two concurrent solves both see an empty slot, and one task's handle was then
     // overwritten without ever being aborted.
     let mut task_slot = state.active_task.lock().await;
-    let req_id = state.request_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    if !is_current_request(&state, req_id) {
+        return; // superseded (cleared / stopped / newer solve) before it could start
+    }
     if let Some(handle) = task_slot.take() {
         handle.abort();
     }
 
-    let _ = app.emit(
-        "solve-status",
-        SolveStatusPayload {
-            state: "streaming".to_string(),
-            screenshots: screenshots.clone(),
-            language: cfg.language.clone(),
-            error: None,
-        },
+    emit_status(
+        &app,
+        req_id,
+        "streaming",
+        screenshots.clone(),
+        &cfg.language,
+        None,
     );
 
     let counter = state.request_counter.clone();
@@ -254,7 +365,7 @@ async fn run_solve_pipeline(app: AppHandle, screenshots: Vec<CapturedImage>, cfg
     let handle = tauri::async_runtime::spawn(async move {
         let app_for_delta = app_for_task.clone();
         let mut seq: u64 = 0;
-        let res = llm::stream_solve(&cfg, &screenshots, req_id, &counter, move |kind, delta| {
+        let emit_delta = move |kind: llm::DeltaKind, delta: String| {
             seq += 1;
             let _ = app_for_delta.emit(
                 "solve-chunk",
@@ -265,39 +376,32 @@ async fn run_solve_pipeline(app: AppHandle, screenshots: Vec<CapturedImage>, cfg
                     delta,
                 },
             );
-        })
-        .await;
+        };
+        let res = match cfg.provider.as_str() {
+            "agy_cli" => agy::stream_solve_agy(&cfg, &screenshots, req_id, &counter, emit_delta).await,
+            _ => llm::stream_solve(&cfg, &screenshots, req_id, &counter, emit_delta).await,
+        };
 
         if counter.load(Ordering::SeqCst) != req_id {
             return;
         }
-
-        let state = app_for_task.state::<AppState>();
-        state.last_solved.store(true, Ordering::SeqCst);
-
         match res {
-            Ok(()) => {
-                let _ = app_for_task.emit(
-                    "solve-status",
-                    SolveStatusPayload {
-                        state: "done".to_string(),
-                        screenshots,
-                        language: cfg.language,
-                        error: None,
-                    },
-                );
-            }
-            Err(err) => {
-                let _ = app_for_task.emit(
-                    "solve-status",
-                    SolveStatusPayload {
-                        state: "error".to_string(),
-                        screenshots,
-                        language: cfg.language,
-                        error: Some(format!("{err:#}")),
-                    },
-                );
-            }
+            Ok(()) => emit_status(
+                &app_for_task,
+                req_id,
+                "done",
+                screenshots,
+                &cfg.language,
+                None,
+            ),
+            Err(err) => emit_status(
+                &app_for_task,
+                req_id,
+                "error",
+                screenshots,
+                &cfg.language,
+                Some(format!("{err:#}")),
+            ),
         }
     });
 
@@ -311,41 +415,40 @@ pub async fn trigger_capture_and_solve(app: AppHandle) {
     };
     let cfg = state.config.read().await.clone();
 
-    if state.last_solved.swap(false, Ordering::SeqCst) {
-        state.screenshots.write().await.clear();
-    }
-
-    let _ = app.emit(
-        "solve-status",
-        SolveStatusPayload {
-            state: "capturing".to_string(),
-            screenshots: state.screenshots.read().await.clone(),
-            language: cfg.language.clone(),
-            error: None,
-        },
-    );
+    // A new question starts now: the previous answer (possibly still streaming) is cancelled
+    // before the screen is grabbed, and nothing it emits afterwards reaches the UI.
+    let req_id = begin_request(&state).await;
+    let queued = state.pending_shots.lock().await.clone();
+    emit_status(&app, req_id, "capturing", queued, &cfg.language, None);
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
     drop(capture_guard);
 
+    if !is_current_request(&state, req_id) {
+        return; // cleared or superseded while the screen was being captured
+    }
+
     match captured {
         Ok(img) => {
-            let mut shots = state.screenshots.write().await;
-            shots.push(img);
-            let snapshot = shots.clone();
-            drop(shots);
-            run_solve_pipeline(app, snapshot, cfg).await;
+            // This question = the appended pages + this capture. The append queue is consumed.
+            let shots = {
+                let mut pending = state.pending_shots.lock().await;
+                let mut shots = std::mem::take(&mut *pending);
+                shots.push(img);
+                shots
+            };
+            *state.solved_shots.lock().await = shots.clone();
+            run_solve_pipeline(app, shots, cfg, req_id).await;
         }
         Err(err) => {
-            let shots = state.screenshots.read().await.clone();
-            let _ = app.emit(
-                "solve-status",
-                SolveStatusPayload {
-                    state: "error".to_string(),
-                    screenshots: shots,
-                    language: cfg.language,
-                    error: Some(format!("截屏失败：{err:#}")),
-                },
+            let queued = state.pending_shots.lock().await.clone();
+            emit_status(
+                &app,
+                req_id,
+                "error",
+                queued,
+                &cfg.language,
+                Some(format!("截屏失败：{err:#}")),
             );
         }
     }
@@ -357,57 +460,38 @@ pub async fn trigger_append_capture(app: AppHandle) {
         return;
     };
     let cfg = state.config.read().await.clone();
-
-    if state.last_solved.swap(false, Ordering::SeqCst) {
-        state.screenshots.write().await.clear();
-    }
+    let epoch = state.clear_epoch.load(Ordering::SeqCst);
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
     drop(capture_guard);
 
-    match captured {
-        Ok(img) => {
-            let mut shots = state.screenshots.write().await;
-            shots.push(img);
-            let snapshot = shots.clone();
-            drop(shots);
-            let _ = app.emit(
-                "queue-updated",
-                QueueUpdatedPayload {
-                    screenshots: snapshot,
-                },
-            );
-        }
-        Err(err) => {
-            let shots = state.screenshots.read().await.clone();
-            let _ = app.emit(
-                "solve-status",
-                SolveStatusPayload {
-                    state: "error".to_string(),
-                    screenshots: shots,
-                    language: cfg.language,
-                    error: Some(format!("追加截屏失败：{err:#}")),
-                },
-            );
-        }
+    if state.clear_epoch.load(Ordering::SeqCst) != epoch {
+        return; // "clear" was pressed while capturing
     }
+
+    let (screenshots, error) = match captured {
+        Ok(img) => {
+            let mut pending = state.pending_shots.lock().await;
+            pending.push(img);
+            (pending.clone(), None)
+        }
+        Err(err) => (
+            state.pending_shots.lock().await.clone(),
+            Some(format!("追加截屏失败：{err:#}")),
+        ),
+    };
+    // Appending never touches the answer that may still be streaming for the previous question.
+    let _ = app.emit("queue-updated", QueueUpdatedPayload { screenshots, error });
 }
 
 pub async fn perform_clear_session(app: &AppHandle) {
     let state = app.state::<AppState>();
-    cancel_active_generation(&state).await;
-    state.screenshots.write().await.clear();
-    state.last_solved.store(false, Ordering::SeqCst);
+    let req_id = begin_request(&state).await;
+    state.clear_epoch.fetch_add(1, Ordering::SeqCst);
+    state.pending_shots.lock().await.clear();
+    state.solved_shots.lock().await.clear();
     let lang = state.config.read().await.language.clone();
-    let _ = app.emit(
-        "solve-status",
-        SolveStatusPayload {
-            state: "idle".to_string(),
-            screenshots: Vec::new(),
-            language: lang,
-            error: None,
-        },
-    );
+    emit_status(app, req_id, "idle", Vec::new(), &lang, None);
 }
 
 pub fn trigger_toggle_window(app: &AppHandle) {
@@ -422,7 +506,7 @@ pub fn trigger_toggle_window(app: &AppHandle) {
                 .try_read()
                 .map(|c| (c.always_on_top, c.click_through))
                 .unwrap_or((true, false));
-            show_overlay(app, &win, always_on_top, click_through);
+            show_overlay(app, &win, always_on_top, click_through, ShowMode::Activate);
         }
     }
 }
@@ -456,36 +540,35 @@ pub async fn apply_global_shortcuts(app: &AppHandle, cfg: &AppConfig) {
             continue;
         }
         let action_owned = action.to_string();
-        let res = app.global_shortcut().on_shortcut(
-            shortcut_str,
-            move |app_handle, _shortcut, event| {
-                if event.state() != ShortcutState::Pressed {
-                    return;
-                }
-                let app_clone = app_handle.clone();
-                match action_owned.as_str() {
-                    "solve" => {
-                        tauri::async_runtime::spawn(async move {
-                            trigger_capture_and_solve(app_clone).await;
-                        });
+        let res =
+            app.global_shortcut()
+                .on_shortcut(shortcut_str, move |app_handle, _shortcut, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
                     }
-                    "append" => {
-                        tauri::async_runtime::spawn(async move {
-                            trigger_append_capture(app_clone).await;
-                        });
+                    let app_clone = app_handle.clone();
+                    match action_owned.as_str() {
+                        "solve" => {
+                            tauri::async_runtime::spawn(async move {
+                                trigger_capture_and_solve(app_clone).await;
+                            });
+                        }
+                        "append" => {
+                            tauri::async_runtime::spawn(async move {
+                                trigger_append_capture(app_clone).await;
+                            });
+                        }
+                        "toggle" => {
+                            trigger_toggle_window(&app_clone);
+                        }
+                        "click_through" => {
+                            tauri::async_runtime::spawn(async move {
+                                toggle_click_through(&app_clone).await;
+                            });
+                        }
+                        _ => {}
                     }
-                    "toggle" => {
-                        trigger_toggle_window(&app_clone);
-                    }
-                    "click_through" => {
-                        tauri::async_runtime::spawn(async move {
-                            toggle_click_through(&app_clone).await;
-                        });
-                    }
-                    _ => {}
-                }
-            },
-        );
+                });
 
         match res {
             Ok(()) => registered.push(format!("{label}: {shortcut_str}")),
@@ -510,10 +593,12 @@ async fn save_config_cmd(
 ) -> Result<SessionInfo, String> {
     config.window_opacity = config.clamped_opacity();
     config.ensure_http_token();
-    save_config(&config).map_err(|e| format!("{e:#}"))?;
-    {
-        let mut guard = state.config.write().await;
-        *guard = config.clone();
+    // An explicit save is the user's decision, so it is written even if the original file could
+    // not be read at startup; afterwards normal saving resumes.
+    state.config_persist.store(true, Ordering::SeqCst);
+    let config = update_config(&state, |c| *c = config).await?;
+    if let Ok(mut w) = state.config_warning.lock() {
+        *w = None;
     }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(config.always_on_top);
@@ -535,10 +620,7 @@ async fn set_always_on_top(
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    let mut cfg = state.config.read().await.clone();
-    cfg.always_on_top = enabled;
-    save_config(&cfg).map_err(|e| format!("{e:#}"))?;
-    *state.config.write().await = cfg;
+    update_config(&state, |c| c.always_on_top = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_always_on_top(enabled)
             .map_err(|e| format!("设置置顶失败: {e}"))?;
@@ -556,13 +638,12 @@ async fn set_window_opacity(
     state: tauri::State<'_, AppState>,
     opacity: f32,
 ) -> Result<f32, String> {
-    let mut cfg = state.config.read().await.clone();
-    cfg.window_opacity = opacity;
-    let clamped = cfg.clamped_opacity();
-    cfg.window_opacity = clamped;
-    save_config(&cfg).map_err(|e| format!("{e:#}"))?;
-    *state.config.write().await = cfg;
-    Ok(clamped)
+    let cfg = update_config(&state, |c| {
+        c.window_opacity = opacity;
+        c.window_opacity = c.clamped_opacity();
+    })
+    .await?;
+    Ok(cfg.window_opacity)
 }
 
 #[tauri::command]
@@ -576,6 +657,10 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
         .trim()
         .is_empty();
 
+    let agy_resolved_path =
+        agy::resolve_agy_binary(&cfg.agy_cli_path).map(|p| p.to_string_lossy().to_string());
+    let agy_available = agy_resolved_path.is_some();
+
     Ok(SessionInfo {
         os: std::env::consts::OS.to_string(),
         global_shortcut_supported: session_type != "wayland" && !registered.is_empty(),
@@ -586,6 +671,9 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
         http_port: cfg.http_port,
         config_path: config_file_path().to_string_lossy().to_string(),
         has_env_api_key: has_env,
+        config_warning: state.config_warning.lock().ok().and_then(|w| w.clone()),
+        agy_available,
+        agy_resolved_path,
     })
 }
 
@@ -611,37 +699,27 @@ async fn regenerate_with_language(
     state: tauri::State<'_, AppState>,
     language: String,
 ) -> Result<(), String> {
-    let mut cfg = state.config.read().await.clone();
-    cfg.language = language;
-    save_config(&cfg).map_err(|e| format!("{e:#}"))?;
-    *state.config.write().await = cfg.clone();
+    let cfg = update_config(&state, |c| c.language = language).await?;
 
-    let shots = state.screenshots.read().await.clone();
+    let shots = state.solved_shots.lock().await.clone();
     if shots.is_empty() {
         return Ok(());
     }
 
+    let req_id = begin_request(&state).await;
     tauri::async_runtime::spawn(async move {
-        run_solve_pipeline(app, shots, cfg).await;
+        run_solve_pipeline(app, shots, cfg, req_id).await;
     });
     Ok(())
 }
 
 #[tauri::command]
 async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    cancel_active_generation(&state).await;
-    let shots = state.screenshots.read().await.clone();
+    // A new id marks the stopped stream stale; "done" under that id keeps the partial answer.
+    let req_id = begin_request(&state).await;
+    let shots = state.solved_shots.lock().await.clone();
     let lang = state.config.read().await.language.clone();
-    state.last_solved.store(!shots.is_empty(), Ordering::SeqCst);
-    let _ = app.emit(
-        "solve-status",
-        SolveStatusPayload {
-            state: "done".to_string(),
-            screenshots: shots,
-            language: lang,
-            error: None,
-        },
-    );
+    emit_status(&app, req_id, "done", shots, &lang, None);
     Ok(())
 }
 
@@ -653,9 +731,34 @@ async fn clear_session(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn test_api_connection(config: AppConfig) -> Result<String, String> {
-    llm::test_connection(&config)
+    let res = match config.provider.as_str() {
+        "agy_cli" => agy::test_agy_connection(&config).await,
+        _ => llm::test_connection(&config).await,
+    };
+    res.map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn list_agy_models(agy_cli_path: Option<String>) -> Result<Vec<agy::AgyModelInfo>, String> {
+    let path = agy_cli_path.unwrap_or_else(|| "agy".to_string());
+    agy::list_agy_models(&path)
         .await
         .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn switch_provider(
+    state: tauri::State<'_, AppState>,
+    provider: String,
+) -> Result<AppConfig, String> {
+    update_config(&state, |c| {
+        c.provider = if provider == "agy_cli" {
+            "agy_cli".to_string()
+        } else {
+            "openai".to_string()
+        };
+    })
+    .await
 }
 
 #[tauri::command]
@@ -684,8 +787,10 @@ async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
         .unwrap_or(760.0)
         .max(240.0);
     let target_h = height.clamp(150.0, max_h);
-    win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(cur_w, target_h)))
-        .map_err(|e| format!("调整窗口高度失败: {e}"))?;
+    win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        cur_w, target_h,
+    )))
+    .map_err(|e| format!("调整窗口高度失败: {e}"))?;
     Ok(())
 }
 
@@ -706,7 +811,9 @@ async fn refresh_transparency(
         let Some(win) = app.get_webview_window("main") else {
             return Ok(());
         };
-        let size = win.inner_size().map_err(|e| format!("读取窗口尺寸失败: {e}"))?;
+        let size = win
+            .inner_size()
+            .map_err(|e| format!("读取窗口尺寸失败: {e}"))?;
         let nudged = tauri::PhysicalSize::new(size.width, size.height + 1);
         let _ = win.set_size(tauri::Size::Physical(nudged));
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -719,8 +826,18 @@ async fn refresh_transparency(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut initial_config = load_config();
-    if initial_config.ensure_http_token() {
+    let LoadedConfig {
+        config: mut initial_config,
+        warning: config_warning,
+        persist: config_persist,
+    } = load_config();
+    if config_warning.is_some() {
+        eprintln!(
+            "[ScreenSolver] {}",
+            config_warning.as_deref().unwrap_or_default()
+        );
+    }
+    if initial_config.ensure_http_token() && config_persist {
         if let Err(e) = save_config(&initial_config) {
             eprintln!("[ScreenSolver] Failed to persist generated HTTP token: {e:#}");
         }
@@ -729,8 +846,9 @@ pub fn run() {
 
     let app_state = AppState {
         config: shared_config.clone(),
-        screenshots: Arc::new(RwLock::new(Vec::new())),
-        last_solved: Arc::new(AtomicBool::new(false)),
+        pending_shots: Mutex::new(Vec::new()),
+        solved_shots: Mutex::new(Vec::new()),
+        clear_epoch: AtomicU64::new(0),
         capturing: Arc::new(AtomicBool::new(false)),
         request_counter: Arc::new(AtomicU64::new(0)),
         active_task: Arc::new(Mutex::new(None)),
@@ -738,6 +856,8 @@ pub fn run() {
         hotkey_warnings: Arc::new(RwLock::new(Vec::new())),
         last_position: std::sync::Mutex::new(None),
         repaint_lock: Mutex::new(()),
+        config_warning: std::sync::Mutex::new(config_warning),
+        config_persist: AtomicBool::new(config_persist),
     };
 
     tauri::Builder::default()
@@ -753,6 +873,8 @@ pub fn run() {
             stop_generation,
             clear_session,
             test_api_connection,
+            list_agy_models,
+            switch_provider,
             hide_window,
             set_always_on_top,
             set_click_through,

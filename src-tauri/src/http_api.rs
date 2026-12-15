@@ -192,7 +192,12 @@ mod tests {
     async fn health_endpoint_returns_expected_json() {
         let app = router_with(Arc::new(CountingDispatcher::default()));
         let response = app
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
 
@@ -208,21 +213,33 @@ mod tests {
     async fn action_routes_require_valid_token() {
         let d = Arc::new(CountingDispatcher::default());
 
-        let no_token = Request::builder().uri("/solve").body(Body::empty()).unwrap();
-        assert_eq!(status_of(router_with(d.clone()), no_token).await, StatusCode::UNAUTHORIZED);
+        let no_token = Request::builder()
+            .uri("/solve")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            status_of(router_with(d.clone()), no_token).await,
+            StatusCode::UNAUTHORIZED
+        );
 
         let bad = Request::builder()
             .uri("/solve?token=deadbeef")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status_of(router_with(d.clone()), bad).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status_of(router_with(d.clone()), bad).await,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(d.solves.load(Ordering::SeqCst), 0);
 
         let via_query = Request::builder()
             .uri(format!("/solve?token={TOKEN}"))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status_of(router_with(d.clone()), via_query).await, StatusCode::OK);
+        assert_eq!(
+            status_of(router_with(d.clone()), via_query).await,
+            StatusCode::OK
+        );
 
         let via_header = Request::builder()
             .method("POST")
@@ -230,7 +247,10 @@ mod tests {
             .header(TOKEN_HEADER, TOKEN)
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status_of(router_with(d.clone()), via_header).await, StatusCode::OK);
+        assert_eq!(
+            status_of(router_with(d.clone()), via_header).await,
+            StatusCode::OK
+        );
         assert_eq!(d.solves.load(Ordering::SeqCst), 2);
     }
 
@@ -242,7 +262,10 @@ mod tests {
             .header("origin", "https://evil.example")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status_of(router_with(d.clone()), req).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status_of(router_with(d.clone()), req).await,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(d.solves.load(Ordering::SeqCst), 0);
     }
 }

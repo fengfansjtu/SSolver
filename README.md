@@ -18,7 +18,9 @@
   - **Linux Wayland**：自动回退 `grim` / `spectacle` / `gnome-screenshot`，并内置本地 HTTP 控制接口（默认 `127.0.0.1:18765`）供系统快捷键通过 `curl` 触发。
   - **Windows**：基于 `xcap` + Win32 `GetCursorPos` 自动截取鼠标所在显示器（或全部显示器拼接）。
 - **无痛处理长题**：支持先按 `Alt+Shift+A` 追加截屏、滚屏后再按 `Alt+Shift+S` 合并发送分析。
-- **OpenAI 兼容接口**：支持 OpenAI、Gemini（OpenAI 兼容端点）、OpenRouter、OneAPI/NewAPI 中转或本地 Ollama / vLLM 多模态模型。
+- **双模型后端支持**：
+  - **OpenAI 兼容 API**：支持 OpenAI、Gemini（OpenAI 兼容端点）、OpenRouter、OneAPI/NewAPI 中转或本地 Ollama / vLLM 多模态模型。
+  - **本机 `agy` CLI（免 API Key）**：直接复用本机已登录的 Antigravity CLI（`agy`）及其 Gemini 模型额度，流式读取截图并输出解答。
 - **一键复制**：流式 Markdown + 语法高亮渲染，支持单代码块「复制代码」与「复制全文」。
 
 ---
@@ -64,7 +66,7 @@ curl -s "http://127.0.0.1:18765/click-through?token=<http_token>"
 
 ### 1. 环境准备
 
-- **Rust**（`rustc` / `cargo`）与 **Node.js**（18+）
+- **Rust**（`rustc` / `cargo`）与 **Node.js**（`^20.19.0` 或 `>=22.12.0`，Vite 8 的要求）
 - **Linux（Ubuntu / Debian）系统依赖**：
   ```bash
   sudo apt-get update
@@ -105,7 +107,9 @@ git push origin v0.1.0
 
 如果未在界面中填写 API Key，程序会自动回退读取环境变量 `OPENAI_API_KEY`。
 
-常见 OpenAI 兼容配置示例：
+常见配置示例：
+- **本机 `agy` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 agy CLI」，确保终端已登录 `agy login`，即可直接使用 `gemini-4-hydrogen-medium` / `gemini-4-carbon-medium` / `gemini-4-neon-high` 等模型。
+- **Gemini OpenAI 兼容端点**：Base URL `https://generativelanguage.googleapis.com/v1beta/openai`，Model `gemini-2.5-flash`
 - **OpenAI**：Base URL `https://api.openai.com/v1`，Model `gpt-4o`
 - **OpenRouter**：Base URL `https://openrouter.ai/api/v1`，Model `google/gemini-2.5-flash` 或 `openai/gpt-4o`
 - **本地 Ollama**：Base URL `http://127.0.0.1:11434/v1`，Model `qwen2.5vl:7b`（本地地址可留空 API Key）

@@ -14,6 +14,14 @@ export interface AppConfig {
   window_opacity: number;
   click_through: boolean;
   http_token: string;
+  provider: "openai" | "agy_cli" | string;
+  agy_cli_path: string;
+  agy_model: string;
+}
+
+export interface AgyModelInfo {
+  id: string;
+  label: string;
 }
 
 export interface SessionInfo {
@@ -26,6 +34,9 @@ export interface SessionInfo {
   http_port: number;
   config_path: string;
   has_env_api_key: boolean;
+  config_warning: string | null;
+  agy_available: boolean;
+  agy_resolved_path: string | null;
 }
 
 export interface CapturedImage {
@@ -38,6 +49,7 @@ export interface CapturedImage {
 export type SolveState = "idle" | "capturing" | "streaming" | "done" | "error";
 
 export interface SolveStatusEvent {
+  request_id: number;
   state: SolveState;
   screenshots: CapturedImage[];
   language: string;
@@ -57,6 +69,7 @@ export interface ClickThroughEvent {
 
 export interface QueueUpdatedEvent {
   screenshots: CapturedImage[];
+  error: string | null;
 }
 
 export const SUPPORTED_LANGUAGES = [
@@ -67,3 +80,13 @@ export const SUPPORTED_LANGUAGES = [
   "Rust",
   "TypeScript",
 ] as const;
+
+export const DEFAULT_AGY_MODELS: AgyModelInfo[] = [
+  { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+  { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
+  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+];

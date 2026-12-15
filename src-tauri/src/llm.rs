@@ -206,7 +206,11 @@ struct StreamProgress {
     done: bool,
 }
 
-fn apply_events<F>(events: Vec<SseEvent>, progress: &mut StreamProgress, on_delta: &mut F) -> Result<()>
+fn apply_events<F>(
+    events: Vec<SseEvent>,
+    progress: &mut StreamProgress,
+    on_delta: &mut F,
+) -> Result<()>
 where
     F: FnMut(DeltaKind, String),
 {
@@ -270,16 +274,18 @@ where
     }
 
     let mut user_content = Vec::with_capacity(screenshots.len() + 1);
+    // Must not presuppose a programming problem: the system prompt has a separate format for
+    // multiple-choice / fill-in questions, and "write code" here would contradict it.
+    let task = format!(
+        "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。",
+        cfg.language
+    );
     let intro = if screenshots.len() == 1 {
-        format!(
-            "请识别以下屏幕截图中的编程题目，并给出解题思路与 {} 参考代码。",
-            cfg.language
-        )
+        task
     } else {
         format!(
-            "以下 {} 张按顺序截取的屏幕图片包含同一道编程题目的不同部分，请综合识别并给出解题思路与 {} 参考代码。",
-            screenshots.len(),
-            cfg.language
+            "以下 {} 张按顺序截取的屏幕图片是同一道题目的不同部分，请综合识别。{task}",
+            screenshots.len()
         )
     };
     user_content.push(json!({
@@ -393,33 +399,40 @@ where
         }
     }
 
+    if let Some(note) = check_completion(&progress, saw_sse_data)? {
+        on_delta(DeltaKind::Content, note.to_string());
+    }
+    Ok(())
+}
+
+/// Decides how a finished stream should be reported. Returns an optional note to append to the
+/// answer, or an error when the answer is missing or was cut off.
+fn check_completion(progress: &StreamProgress, streamed: bool) -> Result<Option<&'static str>> {
     let finish = progress.finish_reason.as_deref().unwrap_or("");
+    let finish_suffix = if finish.is_empty() {
+        String::new()
+    } else {
+        format!("（finish_reason = {finish}）")
+    };
     if !progress.received_content {
         if progress.received_reasoning {
             return Err(anyhow!(
-                "模型只输出了思考过程，没有给出最终答案{}",
-                if finish.is_empty() {
-                    String::new()
-                } else {
-                    format!("（finish_reason = {finish}）")
-                }
+                "模型只输出了思考过程，没有给出最终答案{finish_suffix}"
             ));
         }
         return Err(anyhow!(
-            "模型没有返回任何内容，请确认所选模型支持图片输入{}",
-            if finish.is_empty() {
-                String::new()
-            } else {
-                format!("（finish_reason = {finish}）")
-            }
+            "模型没有返回任何内容，请确认所选模型支持图片输入{finish_suffix}"
         ));
     }
-
-    if let Some(note) = finish_reason_note(finish) {
-        on_delta(DeltaKind::Content, note.to_string());
+    // A well-formed stream ends with `data: [DONE]` and/or a finish_reason. If the connection just
+    // closed without either, the answer (often the code block) may be incomplete: keep what was
+    // received but do not report it as done.
+    if streamed && !progress.done && progress.finish_reason.is_none() {
+        return Err(anyhow!(
+            "响应中断：连接在模型输出结束前被关闭（未收到结束标记），上面的答案可能不完整，可点「重生成」重试"
+        ));
     }
-
-    Ok(())
+    Ok(finish_reason_note(finish))
 }
 
 pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
@@ -454,7 +467,10 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         // Some OpenAI-compatible relays disallow GET /models (404/405); fall back to chat/completions probe
         if status.as_u16() == 401 || status.as_u16() == 403 {
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("鉴权失败 HTTP {status}: {}", text.chars().take(200).collect::<String>()));
+            return Err(anyhow!(
+                "鉴权失败 HTTP {status}: {}",
+                text.chars().take(200).collect::<String>()
+            ));
         }
     }
 
@@ -518,7 +534,8 @@ mod tests {
         let chunk = r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"Hello "}}]}"#;
         assert_eq!(parse_line(chunk), vec![SseEvent::Content("Hello ".into())]);
 
-        let empty_delta = r#"data: {"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
+        let empty_delta =
+            r#"data: {"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
         assert!(parse_line(empty_delta).is_empty());
 
         assert_eq!(parse_line("data: [DONE]"), vec![SseEvent::Done]);
@@ -529,20 +546,33 @@ mod tests {
 
     #[test]
     fn parse_sse_handles_reasoning_finish_and_errors() {
-        let reasoning = r#"data: {"choices":[{"delta":{"reasoning_content":"think","content":null}}]}"#;
-        assert_eq!(parse_line(reasoning), vec![SseEvent::Reasoning("think".into())]);
+        let reasoning =
+            r#"data: {"choices":[{"delta":{"reasoning_content":"think","content":null}}]}"#;
+        assert_eq!(
+            parse_line(reasoning),
+            vec![SseEvent::Reasoning("think".into())]
+        );
 
         let openrouter = r#"data: {"choices":[{"delta":{"reasoning":"hmm"}}]}"#;
-        assert_eq!(parse_line(openrouter), vec![SseEvent::Reasoning("hmm".into())]);
+        assert_eq!(
+            parse_line(openrouter),
+            vec![SseEvent::Reasoning("hmm".into())]
+        );
 
         let finish = r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#;
         assert_eq!(
             parse_line(finish),
-            vec![SseEvent::Content("x".into()), SseEvent::Finish("length".into())]
+            vec![
+                SseEvent::Content("x".into()),
+                SseEvent::Finish("length".into())
+            ]
         );
 
         let err = r#"data: {"error":{"message":"rate limited","type":"rate_limit"}}"#;
-        assert_eq!(parse_line(err), vec![SseEvent::Error("rate limited".into())]);
+        assert_eq!(
+            parse_line(err),
+            vec![SseEvent::Error("rate limited".into())]
+        );
     }
 
     #[test]
@@ -550,7 +580,10 @@ mod tests {
         let body = "{\n  \"choices\": [\n    {\"message\": {\"content\": \"answer\"}, \"finish_reason\": \"stop\"}\n  ]\n}\n";
         assert_eq!(
             parse_full_response(body),
-            Some(vec![SseEvent::Content("answer".into()), SseEvent::Finish("stop".into())])
+            Some(vec![
+                SseEvent::Content("answer".into()),
+                SseEvent::Finish("stop".into())
+            ])
         );
         assert_eq!(
             parse_full_response(r#"{"error":"bad key"}"#),
@@ -565,17 +598,137 @@ mod tests {
         let mut progress = StreamProgress::default();
         let mut cb = |k: DeltaKind, t: String| got.push((k, t));
         apply_events(
-            vec![SseEvent::Reasoning("r".into()), SseEvent::Content("c".into())],
+            vec![
+                SseEvent::Reasoning("r".into()),
+                SseEvent::Content("c".into()),
+            ],
             &mut progress,
             &mut cb,
         )
         .unwrap();
         assert!(progress.received_content && progress.received_reasoning);
-        assert!(apply_events(vec![SseEvent::Error("boom".into())], &mut progress, &mut cb).is_err());
+        assert!(
+            apply_events(vec![SseEvent::Error("boom".into())], &mut progress, &mut cb).is_err()
+        );
         assert_eq!(
             got,
-            vec![(DeltaKind::Reasoning, "r".into()), (DeltaKind::Content, "c".into())]
+            vec![
+                (DeltaKind::Reasoning, "r".into()),
+                (DeltaKind::Content, "c".into())
+            ]
         );
+    }
+
+    #[test]
+    fn completion_requires_end_marker_when_streamed() {
+        let content_only = StreamProgress {
+            received_content: true,
+            ..StreamProgress::default()
+        };
+        let err = check_completion(&content_only, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("响应中断"));
+        // Non-streamed (proxy returned one JSON document): complete by construction.
+        assert_eq!(check_completion(&content_only, false).unwrap(), None);
+
+        let done = StreamProgress {
+            received_content: true,
+            done: true,
+            ..StreamProgress::default()
+        };
+        assert_eq!(check_completion(&done, true).unwrap(), None);
+
+        let truncated_by_limit = StreamProgress {
+            received_content: true,
+            finish_reason: Some("length".into()),
+            ..StreamProgress::default()
+        };
+        assert!(check_completion(&truncated_by_limit, true)
+            .unwrap()
+            .is_some());
+    }
+
+    /// Serves one canned HTTP response on a local port and closes the connection.
+    async fn serve_once(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the request headers + body (Content-Length) so the client is not reset.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let len = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= head_end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn solve_against(body: &'static str) -> (Result<()>, String) {
+        let cfg = AppConfig {
+            api_base_url: serve_once(body).await,
+            model: "mock".into(),
+            ..AppConfig::default()
+        };
+        let shots = vec![CapturedImage {
+            data_url: "data:image/jpeg;base64,AA==".into(),
+            width: 1,
+            height: 1,
+            monitor_label: "test".into(),
+        }];
+        let counter = Arc::new(AtomicU64::new(7));
+        let mut out = String::new();
+        let res = stream_solve(&cfg, &shots, 7, &counter, |kind, t| {
+            if kind == DeltaKind::Content {
+                out.push_str(&t);
+            }
+        })
+        .await;
+        (res, out)
+    }
+
+    #[tokio::test]
+    async fn stream_closed_without_end_marker_is_an_error_but_keeps_text() {
+        let (res, out) =
+            solve_against("data: {\"choices\":[{\"delta\":{\"content\":\"int main() {\"}}]}\n\n")
+                .await;
+        assert!(res.unwrap_err().to_string().contains("响应中断"));
+        assert_eq!(out, "int main() {");
+    }
+
+    #[tokio::test]
+    async fn stream_with_done_marker_succeeds() {
+        let (res, out) = solve_against(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        res.unwrap();
+        assert_eq!(out, "ok");
     }
 
     #[test]

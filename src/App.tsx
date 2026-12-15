@@ -3,8 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { renderMarkdown } from "./markdown";
+import { RequestGate } from "./requestGate";
 import {
+  DEFAULT_AGY_MODELS,
   SUPPORTED_LANGUAGES,
+  type AgyModelInfo,
   type AppConfig,
   type CapturedImage,
   type ClickThroughEvent,
@@ -31,6 +34,9 @@ const DEFAULT_CONFIG: AppConfig = {
   window_opacity: 0.85,
   click_through: false,
   http_token: "",
+  provider: "openai",
+  agy_cli_path: "agy",
+  agy_model: "gemini-4-hydrogen-medium",
 };
 
 /** Streamed tokens are batched and committed at most this often, so markdown + highlighting
@@ -126,9 +132,11 @@ export default function App() {
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [testingConn, setTestingConn] = useState(false);
   const [copiedFull, setCopiedFull] = useState(false);
+  const [configWarningDismissed, setConfigWarningDismissed] = useState(false);
+  const [agyModels, setAgyModels] = useState<AgyModelInfo[]>(DEFAULT_AGY_MODELS);
+  const [loadingAgyModels, setLoadingAgyModels] = useState(false);
 
-  const activeReqIdRef = useRef<number>(0);
-  const lastSeqRef = useRef<number>(0);
+  const requestGateRef = useRef(new RequestGate());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const bannerAreaRef = useRef<HTMLDivElement | null>(null);
@@ -188,11 +196,13 @@ export default function App() {
       }
       pendingContentRef.current = "";
       pendingReasoningRef.current = "";
-      lastSeqRef.current = 0;
+      requestGateRef.current.resetSeq();
       setAnswerText("");
       setReasoningText("");
       stickToBottomRef.current = true;
     };
+
+    const gate = requestGateRef.current;
 
     const register = async <T,>(
       eventName: string,
@@ -210,14 +220,15 @@ export default function App() {
       await Promise.all([
         register<SolveStatusEvent>("solve-status", (event) => {
           const p = event.payload;
+          const verdict = gate.onStatus(p.request_id, p.state);
+          // Late status of an aborted / stopped / cleared request: ignore.
+          if (verdict === "stale") return;
           setSolveState(p.state);
-          setScreenshots(p.screenshots || []);
           setErrorMsg(p.error);
-          if (p.state === "capturing" || p.state === "idle") {
+          if (verdict === "reset") {
             resetAnswer();
           }
           if (p.state === "streaming") {
-            resetAnswer();
             setShowSettings(false);
           }
           if (p.state === "done" || p.state === "error") {
@@ -226,14 +237,13 @@ export default function App() {
         }),
         register<SolveChunkEvent>("solve-chunk", (event) => {
           const { request_id, seq, kind, delta } = event.payload;
-          if (request_id !== activeReqIdRef.current) {
-            activeReqIdRef.current = request_id;
-            lastSeqRef.current = 0;
+          const verdict = gate.chunk(request_id, seq);
+          if (verdict === "stale" || verdict === "duplicate") return;
+          if (verdict === "new") {
+            // A newer request whose status event has not arrived yet: start a fresh answer.
+            resetAnswer();
+            gate.chunk(request_id, seq);
           }
-          if (seq <= lastSeqRef.current) {
-            return;
-          }
-          lastSeqRef.current = seq;
           if (kind === "reasoning") {
             pendingReasoningRef.current += delta;
           } else {
@@ -248,7 +258,7 @@ export default function App() {
         }),
         register<QueueUpdatedEvent>("queue-updated", (event) => {
           setScreenshots(event.payload.screenshots || []);
-          setErrorMsg(null);
+          setErrorMsg(event.payload.error ?? null);
         }),
       ]);
     })();
@@ -470,6 +480,37 @@ export default function App() {
     }
   };
 
+  const handleRefreshAgyModels = async () => {
+    setLoadingAgyModels(true);
+    setTestResult(null);
+    try {
+      const list = await invoke<AgyModelInfo[]>("list_agy_models", {
+        agyCliPath: draftConfig.agy_cli_path,
+      });
+      if (list.length > 0) {
+        setAgyModels(list);
+        setTestResult({ ok: true, msg: `已刷新 ${list.length} 个本机 agy 模型` });
+      } else {
+        setTestResult({ ok: false, msg: "agy models 未返回可用模型" });
+      }
+    } catch (err) {
+      setTestResult({ ok: false, msg: String(err) });
+    } finally {
+      setLoadingAgyModels(false);
+    }
+  };
+
+  const handleSwitchProvider = async (provider: "openai" | "agy_cli") => {
+    try {
+      const updated = await invoke<AppConfig>("switch_provider", { provider });
+      setConfig(updated);
+      setDraftConfig(updated);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(`切换后端失败: ${String(err)}`);
+    }
+  };
+
   const handleCopyFull = async () => {
     if (!answerText) return;
     try {
@@ -482,10 +523,20 @@ export default function App() {
   };
 
   const needsApiKey =
+    config.provider !== "agy_cli" &&
     !config.api_key.trim() &&
     !sessionInfo?.has_env_api_key &&
     !config.api_base_url.includes("127.0.0.1") &&
     !config.api_base_url.includes("localhost");
+
+  const agyModelOptions = useMemo(() => {
+    const base = agyModels.length > 0 ? agyModels : DEFAULT_AGY_MODELS;
+    const current = draftConfig.agy_model.trim();
+    if (current && !base.some((m) => m.id === current)) {
+      return [{ id: current, label: current }, ...base];
+    }
+    return base;
+  }, [agyModels, draftConfig.agy_model]);
 
   const isBusy = solveState === "capturing" || solveState === "streaming";
 
@@ -625,6 +676,16 @@ export default function App() {
           </div>
         )}
 
+        {/* Config file could not be read / was partly invalid at startup */}
+        {sessionInfo?.config_warning && !configWarningDismissed && !showSettings && (
+          <div className="banner banner-warning">
+            <span>{sessionInfo.config_warning}</span>
+            <button type="button" className="btn" onClick={() => setConfigWarningDismissed(true)}>
+              知道了
+            </button>
+          </div>
+        )}
+
         {/* Environment / Hotkey Warning */}
         {sessionInfo && sessionInfo.hotkey_warnings.length > 0 && !showSettings && (
           <div className="banner banner-warning">
@@ -713,67 +774,148 @@ export default function App() {
             <h2>模型与快捷键设置</h2>
 
             <div className="form-group">
-              <label>OpenAI 兼容 API Base URL</label>
-              <input
-                type="text"
-                value={draftConfig.api_base_url}
-                onChange={(e) =>
-                  setDraftConfig({ ...draftConfig, api_base_url: e.target.value })
-                }
-                placeholder="https://api.openai.com/v1"
-              />
+              <label>模型后端</label>
+              <select
+                value={draftConfig.provider}
+                onChange={(e) => {
+                  setTestResult(null);
+                  setDraftConfig({ ...draftConfig, provider: e.target.value });
+                }}
+              >
+                <option value="openai">OpenAI 兼容 API（需要 Base URL / API Key）</option>
+                <option value="agy_cli">本机 agy CLI（免 API Key，复用 Gemini 登录额度）</option>
+              </select>
             </div>
 
-            <div className="form-group">
-              <label>API Key（留空时自动读取环境变量 OPENAI_API_KEY）</label>
-              <div className="input-with-btn">
-                <input
-                  type={showApiKey ? "text" : "password"}
-                  value={draftConfig.api_key}
-                  onChange={(e) =>
-                    setDraftConfig({ ...draftConfig, api_key: e.target.value })
-                  }
-                  placeholder="sk-..."
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setShowApiKey((v) => !v)}
-                >
-                  {showApiKey ? "隐藏" : "显示"}
-                </button>
-              </div>
-            </div>
+            {draftConfig.provider === "agy_cli" ? (
+              <>
+                <div className="form-group">
+                  <label>Gemini / agy 模型</label>
+                  <div className="input-with-btn">
+                    <select
+                      value={draftConfig.agy_model}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, agy_model: e.target.value })
+                      }
+                    >
+                      {agyModelOptions.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} ({m.id})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleRefreshAgyModels()}
+                      disabled={loadingAgyModels}
+                    >
+                      {loadingAgyModels ? "刷新中..." : "刷新列表"}
+                    </button>
+                  </div>
+                </div>
 
-            <div className="form-row">
-              <div className="form-group">
-                <label>视觉模型名称</label>
-                <input
-                  type="text"
-                  value={draftConfig.model}
-                  onChange={(e) =>
-                    setDraftConfig({ ...draftConfig, model: e.target.value })
-                  }
-                  placeholder="gpt-4o"
-                />
-              </div>
+                <div className="form-row">
+                  <div className="form-group">
+                    <label>agy CLI 路径</label>
+                    <input
+                      type="text"
+                      value={draftConfig.agy_cli_path}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, agy_cli_path: e.target.value })
+                      }
+                      placeholder="agy"
+                    />
+                    <span className={`field-hint ${sessionInfo?.agy_available ? "ok" : "warn"}`}>
+                      {sessionInfo?.agy_available
+                        ? `已检测到: ${sessionInfo.agy_resolved_path}`
+                        : "未在默认路径检测到 agy，请确认已安装或填绝对路径"}
+                    </span>
+                  </div>
 
-              <div className="form-group">
-                <label>默认参考代码语言</label>
-                <select
-                  value={draftConfig.language}
-                  onChange={(e) =>
-                    setDraftConfig({ ...draftConfig, language: e.target.value })
-                  }
-                >
-                  {SUPPORTED_LANGUAGES.map((lang) => (
-                    <option key={lang} value={lang}>
-                      {lang}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
+                  <div className="form-group">
+                    <label>默认参考代码语言</label>
+                    <select
+                      value={draftConfig.language}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, language: e.target.value })
+                      }
+                    >
+                      {SUPPORTED_LANGUAGES.map((lang) => (
+                        <option key={lang} value={lang}>
+                          {lang}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="form-group">
+                  <label>OpenAI 兼容 API Base URL</label>
+                  <input
+                    type="text"
+                    value={draftConfig.api_base_url}
+                    onChange={(e) =>
+                      setDraftConfig({ ...draftConfig, api_base_url: e.target.value })
+                    }
+                    placeholder="https://api.openai.com/v1"
+                  />
+                </div>
+
+                <div className="form-group">
+                  <label>API Key（留空时自动读取环境变量 OPENAI_API_KEY）</label>
+                  <div className="input-with-btn">
+                    <input
+                      type={showApiKey ? "text" : "password"}
+                      value={draftConfig.api_key}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, api_key: e.target.value })
+                      }
+                      placeholder="sk-..."
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setShowApiKey((v) => !v)}
+                    >
+                      {showApiKey ? "隐藏" : "显示"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="form-row">
+                  <div className="form-group">
+                    <label>视觉模型名称</label>
+                    <input
+                      type="text"
+                      value={draftConfig.model}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, model: e.target.value })
+                      }
+                      placeholder="gpt-4o"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>默认参考代码语言</label>
+                    <select
+                      value={draftConfig.language}
+                      onChange={(e) =>
+                        setDraftConfig({ ...draftConfig, language: e.target.value })
+                      }
+                    >
+                      {SUPPORTED_LANGUAGES.map((lang) => (
+                        <option key={lang} value={lang}>
+                          {lang}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="form-row">
               <div className="form-group">
@@ -973,7 +1115,10 @@ export default function App() {
           <div>
             <div className="answer-toolbar">
               <span className="answer-badge">
-                模型：{config.model} · 默认语言：{config.language}
+                {config.provider === "agy_cli"
+                  ? `agy CLI · ${config.agy_model}`
+                  : `API · ${config.model}`}{" "}
+                · 默认语言：{config.language}
               </span>
               <button
                 type="button"
@@ -996,6 +1141,15 @@ export default function App() {
               dangerouslySetInnerHTML={{ __html: renderedHtml }}
               onClick={(e) => void handleMarkdownClick(e)}
             />
+          </div>
+        ) : solveState === "streaming" ? (
+          <div className="streaming-placeholder">
+            <span className="status-dot streaming" />
+            <span>
+              {config.provider === "agy_cli"
+                ? `正在通过本机 agy CLI (${config.agy_model}) 读取截图并推理…`
+                : `正在等待模型 (${config.model}) 响应…`}
+            </span>
           </div>
         ) : (
           <div className="welcome-card">
@@ -1021,17 +1175,28 @@ export default function App() {
 
             {needsApiKey && (
               <div className="api-callout">
-                <span>尚未配置 API Key，请先填写 OpenAI 兼容接口信息。</span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => {
-                    setDraftConfig(config);
-                    setShowSettings(true);
-                  }}
-                >
-                  立即配置
-                </button>
+                <span>尚未配置 API Key，可填写接口信息或直接复用本机 agy CLI。</span>
+                <div className="callout-actions">
+                  {sessionInfo?.agy_available && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleSwitchProvider("agy_cli")}
+                    >
+                      直接用本机 agy CLI
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setDraftConfig(config);
+                      setShowSettings(true);
+                    }}
+                  >
+                    立即配置
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -1,0 +1,52 @@
+/**
+ * Decides which backend events belong to the answer currently on screen.
+ *
+ * Request ids only grow (every capture, regenerate, stop and clear starts a new one), so an event
+ * older than the newest id seen is a late event from an aborted / stopped / cleared request and is
+ * dropped. Within one request, chunks carry an increasing `seq`, so duplicates are dropped too.
+ */
+export class RequestGate {
+  private current = 0;
+  private lastSeq = 0;
+
+  /** "stale": drop it. "new": first event of a newer request. "same": the current request. */
+  status(requestId: number): "stale" | "new" | "same" {
+    if (requestId < this.current) return "stale";
+    if (requestId > this.current) {
+      this.current = requestId;
+      this.lastSeq = 0;
+      return "new";
+    }
+    return "same";
+  }
+
+  /**
+   * "stale" / "duplicate": drop it. "new": append it to a fresh answer (a newer request whose
+   * status event has not arrived yet). "ok": append it to the current answer.
+   */
+  chunk(requestId: number, seq: number): "stale" | "duplicate" | "new" | "ok" {
+    const kind = this.status(requestId);
+    if (kind === "stale") return "stale";
+    if (seq <= this.lastSeq) return "duplicate";
+    this.lastSeq = seq;
+    return kind === "new" ? "new" : "ok";
+  }
+
+  /**
+   * Handles a status event. "stale": drop it. "reset": a newer request starts a fresh question
+   * (capturing / streaming / idle), so clear the answer. "keep": apply the state but keep the
+   * answer. Status events of the current request are idempotent and never clear it: chunks may
+   * arrive before their "streaming" status, and "done" after stop must keep the partial answer.
+   */
+  onStatus(requestId: number, state: string): "stale" | "reset" | "keep" {
+    const verdict = this.status(requestId);
+    if (verdict === "stale") return "stale";
+    const startsFresh = state === "capturing" || state === "streaming" || state === "idle";
+    return verdict === "new" && startsFresh ? "reset" : "keep";
+  }
+
+  /** Forget chunk sequence numbers (the answer was reset for the current request). */
+  resetSeq(): void {
+    this.lastSeq = 0;
+  }
+}

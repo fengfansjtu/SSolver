@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "test": "node --experimental-strip-types --no-warnings --test src/**/*.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -26,5 +27,8 @@
     "@vitejs/plugin-react": "^6.0.0",
     "typescript": "^5.8.0",
     "vite": "^8.0.0"
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

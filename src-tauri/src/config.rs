@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -25,6 +25,12 @@ pub struct AppConfig {
     pub click_through: bool,
     /// Shared secret required by the local HTTP control API (`?token=` or `X-ScreenSolver-Token`).
     pub http_token: String,
+    /// Model backend provider: `"openai"` (OpenAI-compatible HTTP API) or `"agy_cli"` (local `agy` CLI).
+    pub provider: String,
+    /// Path or command name for local Antigravity CLI (`agy`).
+    pub agy_cli_path: String,
+    /// Model ID passed to `agy --model`.
+    pub agy_model: String,
 }
 
 impl Default for AppConfig {
@@ -45,6 +51,9 @@ impl Default for AppConfig {
             window_opacity: 0.85,
             click_through: false,
             http_token: String::new(),
+            provider: "openai".to_string(),
+            agy_cli_path: "agy".to_string(),
+            agy_model: "gemini-4-hydrogen-medium".to_string(),
         }
     }
 }
@@ -87,6 +96,10 @@ pub struct SessionInfo {
     pub http_port: u16,
     pub config_path: String,
     pub has_env_api_key: bool,
+    /// Set when the config file could not be read or parsed at startup.
+    pub config_warning: Option<String>,
+    pub agy_available: bool,
+    pub agy_resolved_path: Option<String>,
 }
 
 /// 128-bit hex token. `RandomState` keys are seeded from the OS RNG, which is plenty for a
@@ -114,22 +127,154 @@ pub fn config_file_path() -> PathBuf {
     base.join("screen-solver-mvp").join("config.json")
 }
 
-pub fn load_config() -> AppConfig {
-    let path = config_file_path();
-    let Ok(content) = fs::read_to_string(&path) else {
-        return AppConfig::default();
+/// Result of reading the config file at startup.
+#[derive(Debug)]
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Shown to the user when the file was unreadable or partly invalid.
+    pub warning: Option<String>,
+    /// False when the file exists but could not be read (and so could not be backed up): automatic
+    /// saves are then skipped so the original is never overwritten behind the user's back.
+    pub persist: bool,
+}
+
+pub fn load_config() -> LoadedConfig {
+    load_config_from(&config_file_path())
+}
+
+pub fn load_config_from(path: &Path) -> LoadedConfig {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        // First launch: defaults, and it is fine to create the file.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedConfig {
+                config: AppConfig::default(),
+                warning: None,
+                persist: true,
+            };
+        }
+        Err(e) => {
+            return LoadedConfig {
+                config: AppConfig::default(),
+                warning: Some(format!(
+                    "读取配置文件 {} 失败（{e}），本次以默认设置运行。在你手动「保存配置」之前不会写回该文件，以免覆盖原配置。",
+                    path.display()
+                )),
+                persist: false,
+            };
+        }
     };
-    serde_json::from_str::<AppConfig>(&content).unwrap_or_default()
+
+    let text = String::from_utf8_lossy(&bytes);
+    let parse_err = match serde_json::from_str::<AppConfig>(&text) {
+        Ok(cfg) => {
+            return LoadedConfig {
+                config: cfg,
+                warning: None,
+                persist: true,
+            }
+        }
+        Err(e) => e,
+    };
+
+    // Parse failure: keep a byte-exact backup, then recover every field that is still valid.
+    let backup = backup_path(path);
+    let (config, dropped) = salvage_config(&text);
+    match fs::write(&backup, &bytes) {
+        Ok(()) => LoadedConfig {
+            config,
+            warning: Some(format!(
+                "配置文件解析失败（{parse_err}）。原文件已备份到 {}；已保留可识别的设置，以下字段恢复为默认值：{}",
+                backup.display(),
+                if dropped.is_empty() {
+                    "无".to_string()
+                } else {
+                    dropped.join("、")
+                }
+            )),
+            persist: true,
+        },
+        Err(e) => LoadedConfig {
+            config,
+            warning: Some(format!(
+                "配置文件解析失败（{parse_err}），且备份到 {} 失败（{e}）。本次不会自动写回配置文件。",
+                backup.display()
+            )),
+            persist: false,
+        },
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config.json".to_string());
+    path.with_file_name(format!("{name}.broken-{secs}.bak"))
+}
+
+/// Starts from the defaults and applies each top-level field of `text` that still deserializes,
+/// so one bad value (e.g. `"http_port": "abc"`) does not wipe the API key, model and language.
+/// Returns the recovered config and the names of the fields that had to be dropped.
+pub fn salvage_config(text: &str) -> (AppConfig, Vec<String>) {
+    use serde_json::Value;
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+        return (
+            AppConfig::default(),
+            vec!["全部（文件不是有效的 JSON 对象）".to_string()],
+        );
+    };
+    let mut merged = serde_json::to_value(AppConfig::default()).unwrap_or(Value::Null);
+    let mut dropped = Vec::new();
+    for (key, value) in fields {
+        let mut trial = merged.clone();
+        if let Value::Object(map) = &mut trial {
+            map.insert(key.clone(), value);
+        }
+        if serde_json::from_value::<AppConfig>(trial.clone()).is_ok() {
+            merged = trial;
+        } else {
+            dropped.push(key);
+        }
+    }
+    (serde_json::from_value(merged).unwrap_or_default(), dropped)
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
-    let path = config_file_path();
+    save_config_to(&config_file_path(), cfg)
+}
+
+/// Atomic save: write a sibling temp file, flush it, then rename over the target, so a crash or
+/// a concurrent reader never sees a half-written config. The file holds the API key, so it is
+/// created owner-only on Unix.
+pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(cfg).context("Failed to serialize config")?;
-    fs::write(&path, json).with_context(|| format!("Failed to write {}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        file.write_all(json.as_bytes())
+            .and_then(|_| file.sync_all())
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
     Ok(())
 }
 
@@ -184,6 +329,84 @@ mod tests {
         assert!(!cfg.click_through);
         assert_eq!(cfg.hotkey_click_through, "Alt+Shift+T");
         assert!((cfg.window_opacity - 0.85).abs() < 1e-6);
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.agy_cli_path, "agy");
+        assert_eq!(cfg.agy_model, "gemini-4-hydrogen-medium");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "screensolver-test-{tag}-{}-{}",
+            std::process::id(),
+            generate_token()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn salvage_keeps_valid_fields_when_one_is_bad() {
+        let text = r#"{"language":"Python","model":"local","http_port":"oops","api_key":"sk-x"}"#;
+        let (cfg, dropped) = salvage_config(text);
+        assert_eq!(cfg.language, "Python");
+        assert_eq!(cfg.model, "local");
+        assert_eq!(cfg.api_key, "sk-x");
+        assert_eq!(cfg.http_port, 18765);
+        assert_eq!(dropped, vec!["http_port".to_string()]);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_salvaged() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("config.json");
+        let original = r#"{"language":"Python","model":"local","http_port":"oops"}"#;
+        fs::write(&path, original).unwrap();
+
+        let loaded = load_config_from(&path);
+        assert!(loaded.persist);
+        assert_eq!(loaded.config.language, "Python");
+        assert_eq!(loaded.config.model, "local");
+        assert!(loaded.warning.as_deref().unwrap().contains("http_port"));
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_config_is_first_launch() {
+        let dir = temp_dir("missing");
+        let loaded = load_config_from(&dir.join("config.json"));
+        assert!(loaded.persist && loaded.warning.is_none());
+        assert_eq!(loaded.config, AppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_round_trips_and_leaves_no_temp_file() {
+        let dir = temp_dir("save");
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            language: "Go".into(),
+            ..AppConfig::default()
+        };
+        save_config_to(&path, &cfg).unwrap();
+        save_config_to(&path, &cfg).unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.config, cfg);
+        assert!(!path.with_extension("json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
