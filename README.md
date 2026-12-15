@@ -20,9 +20,11 @@
   - **Windows**：基于 `xcap` + Win32 `GetCursorPos` 自动截取鼠标所在显示器（或全部显示器拼接）。
 - **无痛处理长题**：先按 `Alt+Shift+S` 截取首屏解题，发现题目还有下文时滚屏按 `Alt+Shift+A`，自动追加后续截图并与前序截图合并重新分析。
 - **直接输入与多轮追问**：底部内置输入窗口，既可直接输入文字题目求解，也可在当前截图或文字解答的基础上继续追问。
-- **双模型后端支持**：
+- **多模型后端支持**：
   - **OpenAI 兼容 API**：支持 OpenAI、Gemini（OpenAI 兼容端点）、OpenRouter、OneAPI/NewAPI 中转或本地 Ollama / vLLM 多模态模型。
   - **本机 `agy` CLI（免 API Key）**：直接复用本机已登录的 Antigravity CLI（`agy`）及其 Gemini 模型额度，流式读取截图并输出解答。
+  - **本机 `claude` CLI（免 API Key）**：复用本机 Claude Code CLI（`claude`）及已登录订阅/环境变量，以只读模式读取截图并流式输出思考过程与解答。
+  - **本机 `codex` CLI（免 API Key）**：复用本机 OpenAI Codex CLI（`codex`）及已登录额度，通过 `--image` 识图并流式输出解答。
 - **一键复制**：流式 Markdown + 语法高亮渲染，支持单代码块「复制代码」与「复制全文」。
 
 ---
@@ -113,6 +115,7 @@ git push origin v0.1.0
 
 常见配置示例：
 - **本机 `agy` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 agy CLI」，确保终端已登录 `agy login`，即可直接使用 `gemini-4-hydrogen-medium` / `gemini-4-carbon-medium` / `gemini-4-neon-high` 等模型；如本机未开启全局系统代理，可在设置中直接填入 Clash 代理地址（如 `http://127.0.0.1:7897` 或 `http://127.0.0.1:7890`）。
+- **本机 `claude` / `codex` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 Claude Code CLI」或「本机 Codex CLI」，确保终端已完成对应 CLI 登录认证（`claude` / `codex login`）；可选填写模型名（如 `sonnet`、`opus`、`gpt-6.2-sol`、`gpt-6.3-astra`、`gpt-6.1-terra`）与代理地址。
 - **Gemini OpenAI 兼容端点**：Base URL `https://generativelanguage.googleapis.com/v1beta/openai`，Model `gemini-2.5-flash`
 - **OpenAI**：Base URL `https://api.openai.com/v1`，Model `gpt-4o`
 - **OpenRouter**：Base URL `https://openrouter.ai/api/v1`，Model `google/gemini-2.5-flash` 或 `openai/gpt-4o`

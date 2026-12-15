@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod capture;
+pub mod cli_providers;
 pub mod config;
 pub mod focus;
 pub mod http_api;
@@ -696,6 +697,30 @@ async fn run_solve_pipeline(
                 )
                 .await
             }
+            "claude_cli" => {
+                cli_providers::stream_solve_claude(
+                    &cfg,
+                    &screenshots,
+                    &prior_turns,
+                    user_text.as_deref(),
+                    req_id,
+                    &counter,
+                    emit_delta,
+                )
+                .await
+            }
+            "codex_cli" => {
+                cli_providers::stream_solve_codex(
+                    &cfg,
+                    &screenshots,
+                    &prior_turns,
+                    user_text.as_deref(),
+                    req_id,
+                    &counter,
+                    emit_delta,
+                )
+                .await
+            }
             _ => {
                 llm::stream_solve(
                     &cfg,
@@ -993,6 +1018,12 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
     let agy_resolved_path =
         agy::resolve_agy_binary(&cfg.agy_cli_path).map(|p| p.to_string_lossy().to_string());
     let agy_available = agy_resolved_path.is_some();
+    let claude_resolved_path = agy::resolve_cli_binary(&cfg.claude_cli_path, "claude")
+        .map(|p| p.to_string_lossy().to_string());
+    let claude_available = claude_resolved_path.is_some();
+    let codex_resolved_path = agy::resolve_cli_binary(&cfg.codex_cli_path, "codex")
+        .map(|p| p.to_string_lossy().to_string());
+    let codex_available = codex_resolved_path.is_some();
 
     Ok(SessionInfo {
         os: std::env::consts::OS.to_string(),
@@ -1007,6 +1038,10 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
         config_warning: state.config_warning.lock().ok().and_then(|w| w.clone()),
         agy_available,
         agy_resolved_path,
+        claude_available,
+        claude_resolved_path,
+        codex_available,
+        codex_resolved_path,
     })
 }
 
@@ -1188,6 +1223,8 @@ async fn clear_session(app: AppHandle) -> Result<(), String> {
 async fn test_api_connection(config: AppConfig) -> Result<String, String> {
     let res = match config.provider.as_str() {
         "agy_cli" => agy::test_agy_connection(&config).await,
+        "claude_cli" => cli_providers::test_claude_connection(&config).await,
+        "codex_cli" => cli_providers::test_codex_connection(&config).await,
         _ => llm::test_connection(&config).await,
     };
     res.map_err(|e| format!("{e:#}"))
@@ -1211,10 +1248,9 @@ async fn switch_provider(
     provider: String,
 ) -> Result<AppConfig, String> {
     update_config(&state, |c| {
-        c.provider = if provider == "agy_cli" {
-            "agy_cli".to_string()
-        } else {
-            "openai".to_string()
+        c.provider = match provider.as_str() {
+            "agy_cli" | "claude_cli" | "codex_cli" => provider,
+            _ => "openai".to_string(),
         };
     })
     .await

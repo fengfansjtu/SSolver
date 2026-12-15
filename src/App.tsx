@@ -39,8 +39,89 @@ const DEFAULT_CONFIG: AppConfig = {
   agy_cli_path: "agy",
   agy_model: "gemini-4-hydrogen-medium",
   agy_proxy: "",
+  claude_cli_path: "claude",
+  claude_model: "",
+  claude_proxy: "",
+  codex_cli_path: "codex",
+  codex_model: "",
+  codex_proxy: "",
   exclude_from_capture: true,
 };
+
+interface CliBackendMeta {
+  label: string;
+  binaryName: string;
+  modelField: "claude_model" | "codex_model";
+  proxyField: "claude_proxy" | "codex_proxy";
+  pathField: "claude_cli_path" | "codex_cli_path";
+  availableField: "claude_available" | "codex_available";
+  resolvedPathField: "claude_resolved_path" | "codex_resolved_path";
+  presets: string[];
+  modelPlaceholder: string;
+}
+
+const CLI_BACKEND_META: Record<"claude_cli" | "codex_cli", CliBackendMeta> = {
+  claude_cli: {
+    label: "Claude Code CLI",
+    binaryName: "claude",
+    modelField: "claude_model",
+    proxyField: "claude_proxy",
+    pathField: "claude_cli_path",
+    availableField: "claude_available",
+    resolvedPathField: "claude_resolved_path",
+    presets: ["sonnet", "opus", "haiku"],
+    modelPlaceholder: "留空使用 CLI 默认模型（或填 sonnet / opus / 完整模型 ID）",
+  },
+  codex_cli: {
+    label: "Codex CLI",
+    binaryName: "codex",
+    modelField: "codex_model",
+    proxyField: "codex_proxy",
+    pathField: "codex_cli_path",
+    availableField: "codex_available",
+    resolvedPathField: "codex_resolved_path",
+    presets: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"],
+    modelPlaceholder: "留空使用 CLI 默认模型（或填 gpt-6.2-sol / gpt-6.3-astra / gpt-6.1-terra 等）",
+  },
+};
+
+function formatProviderBadge(cfg: AppConfig): string {
+  switch (cfg.provider) {
+    case "agy_cli":
+      return `agy CLI · ${cfg.agy_model || "默认"}`;
+    case "claude_cli":
+      return `Claude CLI · ${cfg.claude_model.trim() || "默认"}`;
+    case "codex_cli":
+      return `Codex CLI · ${cfg.codex_model.trim() || "默认"}`;
+    default:
+      return `API · ${cfg.model}`;
+  }
+}
+
+function formatStreamingStatus(cfg: AppConfig, hasShots: boolean): string {
+  switch (cfg.provider) {
+    case "agy_cli": {
+      const m = cfg.agy_model || "默认";
+      return hasShots
+        ? `正在通过本机 agy CLI (${m}) 读取截图并推理…`
+        : `正在通过本机 agy CLI (${m}) 推理…`;
+    }
+    case "claude_cli": {
+      const m = cfg.claude_model.trim() || "默认";
+      return hasShots
+        ? `正在通过本机 Claude CLI (${m}) 读取截图并推理…`
+        : `正在通过本机 Claude CLI (${m}) 推理…`;
+    }
+    case "codex_cli": {
+      const m = cfg.codex_model.trim() || "默认";
+      return hasShots
+        ? `正在通过本机 Codex CLI (${m}) 识别截图并推理…`
+        : `正在通过本机 Codex CLI (${m}) 推理…`;
+    }
+    default:
+      return `正在等待模型 (${cfg.model}) 响应…`;
+  }
+}
 
 /** Streamed tokens are batched and committed at most this often, so markdown + highlighting
  *  run ~12x/s instead of once per token (which is O(n²) over a long answer). */
@@ -540,7 +621,9 @@ export default function App() {
     }
   };
 
-  const handleSwitchProvider = async (provider: "openai" | "agy_cli") => {
+  const handleSwitchProvider = async (
+    provider: "openai" | "agy_cli" | "claude_cli" | "codex_cli"
+  ) => {
     try {
       const updated = await invoke<AppConfig>("switch_provider", { provider });
       setConfig(updated);
@@ -594,7 +677,7 @@ export default function App() {
   };
 
   const needsApiKey =
-    config.provider !== "agy_cli" &&
+    config.provider === "openai" &&
     !config.api_key.trim() &&
     !sessionInfo?.has_env_api_key &&
     !config.api_base_url.includes("127.0.0.1") &&
@@ -860,6 +943,8 @@ export default function App() {
               >
                 <option value="openai">OpenAI 兼容 API（需要 Base URL / API Key）</option>
                 <option value="agy_cli">本机 agy CLI（免 API Key，复用 Gemini 登录额度）</option>
+                <option value="claude_cli">本机 Claude Code CLI（免 API Key，复用 claude 登录）</option>
+                <option value="codex_cli">本机 Codex CLI（免 API Key，复用 codex 登录）</option>
               </select>
             </div>
 
@@ -972,6 +1057,163 @@ export default function App() {
                   </div>
                 </div>
               </>
+            ) : draftConfig.provider === "claude_cli" || draftConfig.provider === "codex_cli" ? (
+              (() => {
+                const meta = CLI_BACKEND_META[draftConfig.provider];
+                const currentModel = draftConfig[meta.modelField];
+                const currentProxy = draftConfig[meta.proxyField];
+                const currentPath = draftConfig[meta.pathField];
+                const isAvailable = sessionInfo?.[meta.availableField] ?? false;
+                const resolvedPath = sessionInfo?.[meta.resolvedPathField] ?? null;
+
+                return (
+                  <>
+                    <div className="form-group">
+                      <label>{meta.label} 模型（可选，留空使用 CLI 默认配置）</label>
+                      <div className="input-with-btn">
+                        <input
+                          type="text"
+                          value={currentModel}
+                          onChange={(e) =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              [meta.modelField]: e.target.value,
+                            })
+                          }
+                          placeholder={meta.modelPlaceholder}
+                        />
+                        {meta.presets.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setDraftConfig({
+                                ...draftConfig,
+                                [meta.modelField]: preset,
+                              })
+                            }
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                        {currentModel && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setDraftConfig({
+                                ...draftConfig,
+                                [meta.modelField]: "",
+                              })
+                            }
+                          >
+                            默认
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="form-group">
+                      <label>代理地址（可选，如 Clash 代理接口）</label>
+                      <div className="input-with-btn">
+                        <input
+                          type="text"
+                          value={currentProxy}
+                          onChange={(e) =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              [meta.proxyField]: e.target.value,
+                            })
+                          }
+                          placeholder="http://127.0.0.1:7897（留空则沿用系统环境）"
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              [meta.proxyField]: "http://127.0.0.1:7897",
+                            })
+                          }
+                          title="填入 Clash Verge / 默认混合端口 7897"
+                        >
+                          7897
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              [meta.proxyField]: "http://127.0.0.1:7890",
+                            })
+                          }
+                          title="填入 Clash 经典默认端口 7890"
+                        >
+                          7890
+                        </button>
+                        {currentProxy && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setDraftConfig({
+                                ...draftConfig,
+                                [meta.proxyField]: "",
+                              })
+                            }
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      <span className="field-hint">
+                        支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
+                      </span>
+                    </div>
+
+                    <div className="form-row">
+                      <div className="form-group">
+                        <label>{meta.binaryName} CLI 路径</label>
+                        <input
+                          type="text"
+                          value={currentPath}
+                          onChange={(e) =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              [meta.pathField]: e.target.value,
+                            })
+                          }
+                          placeholder={meta.binaryName}
+                        />
+                        <span className={`field-hint ${isAvailable ? "ok" : "warn"}`}>
+                          {isAvailable
+                            ? `已检测到: ${resolvedPath}`
+                            : `未在默认路径检测到 ${meta.binaryName}，请确认已安装或填绝对路径`}
+                        </span>
+                      </div>
+
+                      <div className="form-group">
+                        <label>默认参考代码语言</label>
+                        <select
+                          value={draftConfig.language}
+                          onChange={(e) =>
+                            setDraftConfig({ ...draftConfig, language: e.target.value })
+                          }
+                        >
+                          {SUPPORTED_LANGUAGES.map((lang) => (
+                            <option key={lang} value={lang}>
+                              {lang}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()
             ) : (
               <>
                 <div className="form-group">
@@ -1248,10 +1490,7 @@ export default function App() {
           <div>
             <div className="answer-toolbar">
               <span className="answer-badge">
-                {config.provider === "agy_cli"
-                  ? `agy CLI · ${config.agy_model}`
-                  : `API · ${config.model}`}{" "}
-                · 默认语言：{config.language}
+                {formatProviderBadge(config)} · 默认语言：{config.language}
               </span>
               <div className="answer-toolbar-actions">
                 {solvedShots.length === 0 && (
@@ -1336,13 +1575,7 @@ export default function App() {
             ) : solveState === "streaming" ? (
               <div className="streaming-placeholder">
                 <span className="status-dot streaming" />
-                <span>
-                  {config.provider === "agy_cli"
-                    ? solvedShots.length > 0
-                      ? `正在通过本机 agy CLI (${config.agy_model}) 读取截图并推理…`
-                      : `正在通过本机 agy CLI (${config.agy_model}) 推理…`
-                    : `正在等待模型 (${config.model}) 响应…`}
-                </span>
+                <span>{formatStreamingStatus(config, solvedShots.length > 0)}</span>
               </div>
             ) : null}
           </div>
@@ -1370,7 +1603,7 @@ export default function App() {
 
             {needsApiKey && (
               <div className="api-callout">
-                <span>尚未配置 API Key，可填写接口信息或直接复用本机 agy CLI。</span>
+                <span>尚未配置 API Key，可填写接口信息或直接复用本机已登录 CLI。</span>
                 <div className="callout-actions">
                   {sessionInfo?.agy_available && (
                     <button
@@ -1378,7 +1611,25 @@ export default function App() {
                       className="btn"
                       onClick={() => void handleSwitchProvider("agy_cli")}
                     >
-                      直接用本机 agy CLI
+                      用 agy CLI
+                    </button>
+                  )}
+                  {sessionInfo?.claude_available && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleSwitchProvider("claude_cli")}
+                    >
+                      用 Claude CLI
+                    </button>
+                  )}
+                  {sessionInfo?.codex_available && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleSwitchProvider("codex_cli")}
+                    >
+                      用 Codex CLI
                     </button>
                   )}
                   <button

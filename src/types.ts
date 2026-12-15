@@ -14,10 +14,16 @@ export interface AppConfig {
   window_opacity: number;
   click_through: boolean;
   http_token: string;
-  provider: "openai" | "agy_cli" | string;
+  provider: "openai" | "agy_cli" | "claude_cli" | "codex_cli" | string;
   agy_cli_path: string;
   agy_model: string;
   agy_proxy: string;
+  claude_cli_path: string;
+  claude_model: string;
+  claude_proxy: string;
+  codex_cli_path: string;
+  codex_model: string;
+  codex_proxy: string;
   exclude_from_capture: boolean;
 }
 
@@ -39,6 +45,10 @@ export interface SessionInfo {
   config_warning: string | null;
   agy_available: boolean;
   agy_resolved_path: string | null;
+  claude_available: boolean;
+  claude_resolved_path: string | null;
+  codex_available: boolean;
+  codex_resolved_path: string | null;
 }
 
 export interface CapturedImage {

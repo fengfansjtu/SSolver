@@ -47,11 +47,28 @@ fn absolutize_file(p: &Path) -> PathBuf {
     })
 }
 
-/// Resolves the `agy` executable path from user config, `PATH`, or `~/.local/bin`, always
-/// returning an absolute path when possible so `current_dir` overrides in child spawns still work.
-pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(dir: &Path, candidate: &str) -> Option<PathBuf> {
+    let direct = dir.join(candidate);
+    if direct.is_file() {
+        return Some(absolutize_file(&direct));
+    }
+    #[cfg(target_os = "windows")]
+    if Path::new(candidate).extension().is_none() {
+        for ext in ["exe", "cmd", "bat"] {
+            let with_ext = dir.join(format!("{candidate}.{ext}"));
+            if with_ext.is_file() {
+                return Some(absolutize_file(&with_ext));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a CLI executable path from user config, `PATH`, or common user-local install dirs,
+/// always returning an absolute path when possible so `current_dir` overrides in child spawns still work.
+pub fn resolve_cli_binary(configured: &str, default_name: &str) -> Option<PathBuf> {
     let raw = configured.trim();
-    let candidate = if raw.is_empty() { "agy" } else { raw };
+    let candidate = if raw.is_empty() { default_name } else { raw };
 
     let direct = Path::new(candidate);
     if candidate.contains('/') || candidate.contains('\\') {
@@ -72,31 +89,47 @@ pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
 
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
-            let p = dir.join(candidate);
-            if p.is_file() {
-                return Some(absolutize_file(&p));
+            if let Some(found) = find_executable_in_dir(&dir, candidate) {
+                return Some(found);
             }
-            #[cfg(target_os = "windows")]
-            if Path::new(candidate).extension().is_none() {
-                for ext in ["exe", "cmd", "bat"] {
-                    let pe = dir.join(format!("{candidate}.{ext}"));
-                    if pe.is_file() {
-                        return Some(absolutize_file(&pe));
-                    }
-                }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let npm_dir = PathBuf::from(app_data).join("npm");
+            if let Some(found) = find_executable_in_dir(&npm_dir, candidate) {
+                return Some(found);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let local_bin = home.join(".local").join("bin");
+            if let Some(found) = find_executable_in_dir(&local_bin, candidate) {
+                return Some(found);
             }
         }
     }
 
     #[cfg(unix)]
     if let Some(home) = dirs::home_dir() {
-        let fallback = home.join(".local").join("bin").join(candidate);
-        if fallback.is_file() {
-            return Some(absolutize_file(&fallback));
+        for dir in [
+            home.join(".local").join("bin"),
+            home.join(".npm-global").join("bin"),
+        ] {
+            if let Some(found) = find_executable_in_dir(&dir, candidate) {
+                return Some(found);
+            }
         }
     }
 
     None
+}
+
+/// Resolves the `agy` executable path from user config, `PATH`, or `~/.local/bin`, always
+/// returning an absolute path when possible so `current_dir` overrides in child spawns still work.
+pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
+    resolve_cli_binary(configured, "agy")
 }
 
 /// Parses `agy models` stdout (cleaning terminal `\r` spinner frames) into `(id, label)` entries.
@@ -229,7 +262,7 @@ fn merged_no_proxy(existing: Option<&str>) -> String {
     items.join(",")
 }
 
-fn configure_command(bin: &Path, proxy: &str) -> Command {
+pub(crate) fn configure_command(bin: &Path, proxy: &str) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
     if let Some(proxy_url) = normalize_proxy_url(proxy) {

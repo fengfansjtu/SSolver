@@ -25,7 +25,7 @@ pub struct AppConfig {
     pub click_through: bool,
     /// Shared secret required by the local HTTP control API (`?token=` or `X-SSolver-Token`).
     pub http_token: String,
-    /// Model backend provider: `"openai"` (OpenAI-compatible HTTP API) or `"agy_cli"` (local `agy` CLI).
+    /// Model backend provider: `"openai"`, `"agy_cli"`, `"claude_cli"`, or `"codex_cli"`.
     pub provider: String,
     /// Path or command name for local Antigravity CLI (`agy`).
     pub agy_cli_path: String,
@@ -33,6 +33,18 @@ pub struct AppConfig {
     pub agy_model: String,
     /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `agy` CLI subprocesses.
     pub agy_proxy: String,
+    /// Path or command name for local Claude Code CLI (`claude`).
+    pub claude_cli_path: String,
+    /// Optional model ID or alias passed to `claude --model` (empty = CLI default).
+    pub claude_model: String,
+    /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `claude` CLI subprocesses.
+    pub claude_proxy: String,
+    /// Path or command name for local OpenAI Codex CLI (`codex`).
+    pub codex_cli_path: String,
+    /// Optional model ID passed to `codex exec --model` (empty = CLI default).
+    pub codex_model: String,
+    /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `codex` CLI subprocesses.
+    pub codex_proxy: String,
     /// When true on Windows 10 (2004+) / 11, applies `WDA_EXCLUDEFROMCAPTURE` so screenshots and
     /// screen recordings ignore the overlay without needing to hide it.
     pub exclude_from_capture: bool,
@@ -60,6 +72,12 @@ impl Default for AppConfig {
             agy_cli_path: "agy".to_string(),
             agy_model: "gemini-4-hydrogen-medium".to_string(),
             agy_proxy: String::new(),
+            claude_cli_path: "claude".to_string(),
+            claude_model: String::new(),
+            claude_proxy: String::new(),
+            codex_cli_path: "codex".to_string(),
+            codex_model: String::new(),
+            codex_proxy: String::new(),
             exclude_from_capture: true,
         }
     }
@@ -107,6 +125,10 @@ pub struct SessionInfo {
     pub config_warning: Option<String>,
     pub agy_available: bool,
     pub agy_resolved_path: Option<String>,
+    pub claude_available: bool,
+    pub claude_resolved_path: Option<String>,
+    pub codex_available: bool,
+    pub codex_resolved_path: Option<String>,
 }
 
 /// 128-bit hex token. `RandomState` keys are seeded from the OS RNG, which is plenty for a
@@ -367,6 +389,12 @@ mod tests {
         assert_eq!(cfg.agy_cli_path, "agy");
         assert_eq!(cfg.agy_model, "gemini-4-hydrogen-medium");
         assert!(cfg.agy_proxy.is_empty());
+        assert_eq!(cfg.claude_cli_path, "claude");
+        assert!(cfg.claude_model.is_empty());
+        assert!(cfg.claude_proxy.is_empty());
+        assert_eq!(cfg.codex_cli_path, "codex");
+        assert!(cfg.codex_model.is_empty());
+        assert!(cfg.codex_proxy.is_empty());
         assert!(cfg.exclude_from_capture);
     }
 
