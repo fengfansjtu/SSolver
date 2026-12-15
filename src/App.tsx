@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { renderMarkdown } from "./markdown";
 import {
   SUPPORTED_LANGUAGES,
   type AppConfig,
   type CapturedImage,
+  type ClickThroughEvent,
   type QueueUpdatedEvent,
   type SessionInfo,
   type SolveChunkEvent,
@@ -22,11 +24,18 @@ const DEFAULT_CONFIG: AppConfig = {
   hotkey_solve: "Alt+Shift+S",
   hotkey_append: "Alt+Shift+A",
   hotkey_toggle: "Alt+Shift+H",
+  hotkey_click_through: "Alt+Shift+T",
   http_port: 18765,
   extra_instruction: "",
   always_on_top: true,
   window_opacity: 0.85,
+  click_through: false,
+  http_token: "",
 };
+
+/** Streamed tokens are batched and committed at most this often, so markdown + highlighting
+ *  run ~12x/s instead of once per token (which is O(n²) over a long answer). */
+const STREAM_FLUSH_MS = 80;
 
 const STATUS_LABELS: Record<SolveState, string> = {
   idle: "就绪",
@@ -35,6 +44,64 @@ const STATUS_LABELS: Record<SolveState, string> = {
   done: "已完成",
   error: "出错",
 };
+
+/** Elements that keep their own mouse behaviour (clicking, typing, selecting answer text to copy).
+ *  A press anywhere else moves the window. */
+const NO_DRAG_SELECTOR = [
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "option",
+  "label",
+  "summary",
+  "a",
+  "code",
+  "pre",
+  ".markdown-body",
+  ".reasoning-block",
+  ".banner-error span",
+  ".cli-box",
+  "[data-no-drag]",
+].join(",");
+
+/** True when the press lands on an element's own scrollbar (which must keep scrolling, not drag). */
+function isOnScrollbar(el: HTMLElement, e: React.MouseEvent): boolean {
+  const rect = el.getBoundingClientRect();
+  const onVertical = el.scrollHeight > el.clientHeight && e.clientX >= rect.left + el.clientLeft + el.clientWidth;
+  const onHorizontal = el.scrollWidth > el.clientWidth && e.clientY >= rect.top + el.clientTop + el.clientHeight;
+  return onVertical || onHorizontal;
+}
+
+function handleWindowDragStart(e: React.MouseEvent<HTMLDivElement>) {
+  if (e.button !== 0 || e.detail > 1) return;
+  const target = e.target as HTMLElement | null;
+  if (!target || target.closest(NO_DRAG_SELECTOR)) return;
+  if (isOnScrollbar(target, e)) return;
+  e.preventDefault();
+  void getCurrentWindow().startDragging();
+}
+
+/** See `refresh_transparency` (Rust): WebKitGTK leaves stale opaque pixels when the background gets
+ *  more transparent, so every opacity change asks for a forced repaint, throttled (leading +
+ *  trailing) to keep slider dragging smooth. */
+const TRANSPARENCY_REFRESH_MS = 80;
+let lastTransparencyRefresh = 0;
+let transparencyRefreshTimer: number | null = null;
+
+function scheduleTransparencyRefresh() {
+  const run = () => {
+    transparencyRefreshTimer = null;
+    lastTransparencyRefresh = Date.now();
+    void invoke("refresh_transparency");
+  };
+  const wait = TRANSPARENCY_REFRESH_MS - (Date.now() - lastTransparencyRefresh);
+  if (wait <= 0 && transparencyRefreshTimer === null) {
+    run();
+  } else if (transparencyRefreshTimer === null) {
+    transparencyRefreshTimer = window.setTimeout(run, Math.max(wait, 0));
+  }
+}
 
 function applyOpacityCss(alpha: number) {
   const a = Math.min(1, Math.max(0.15, Number.isFinite(alpha) ? alpha : 0.85));
@@ -52,6 +119,7 @@ export default function App() {
   const [solveState, setSolveState] = useState<SolveState>("idle");
   const [screenshots, setScreenshots] = useState<CapturedImage[]>([]);
   const [answerText, setAnswerText] = useState("");
+  const [reasoningText, setReasoningText] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
@@ -70,6 +138,9 @@ export default function App() {
   const resizeTimerRef = useRef<number | null>(null);
   const opacityTimerRef = useRef<number | null>(null);
   const stickToBottomRef = useRef(true);
+  const pendingContentRef = useRef("");
+  const pendingReasoningRef = useRef("");
+  const flushTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -91,6 +162,38 @@ export default function App() {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
+    const flushPending = () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      const content = pendingContentRef.current;
+      const reasoning = pendingReasoningRef.current;
+      pendingContentRef.current = "";
+      pendingReasoningRef.current = "";
+      if (content) setAnswerText((prev) => prev + content);
+      if (reasoning) setReasoningText((prev) => prev + reasoning);
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(flushPending, STREAM_FLUSH_MS);
+      }
+    };
+
+    const resetAnswer = () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      pendingContentRef.current = "";
+      pendingReasoningRef.current = "";
+      lastSeqRef.current = 0;
+      setAnswerText("");
+      setReasoningText("");
+      stickToBottomRef.current = true;
+    };
+
     const register = async <T,>(
       eventName: string,
       handler: (event: { payload: T }) => void,
@@ -111,19 +214,18 @@ export default function App() {
           setScreenshots(p.screenshots || []);
           setErrorMsg(p.error);
           if (p.state === "capturing" || p.state === "idle") {
-            lastSeqRef.current = 0;
-            setAnswerText("");
-            stickToBottomRef.current = true;
+            resetAnswer();
           }
           if (p.state === "streaming") {
-            lastSeqRef.current = 0;
-            setAnswerText("");
+            resetAnswer();
             setShowSettings(false);
-            stickToBottomRef.current = true;
+          }
+          if (p.state === "done" || p.state === "error") {
+            flushPending();
           }
         }),
         register<SolveChunkEvent>("solve-chunk", (event) => {
-          const { request_id, seq, delta } = event.payload;
+          const { request_id, seq, kind, delta } = event.payload;
           if (request_id !== activeReqIdRef.current) {
             activeReqIdRef.current = request_id;
             lastSeqRef.current = 0;
@@ -132,7 +234,17 @@ export default function App() {
             return;
           }
           lastSeqRef.current = seq;
-          setAnswerText((prev) => prev + delta);
+          if (kind === "reasoning") {
+            pendingReasoningRef.current += delta;
+          } else {
+            pendingContentRef.current += delta;
+          }
+          scheduleFlush();
+        }),
+        register<ClickThroughEvent>("click-through-changed", (event) => {
+          const enabled = event.payload.enabled;
+          setConfig((prev) => ({ ...prev, click_through: enabled }));
+          setDraftConfig((prev) => ({ ...prev, click_through: enabled }));
         }),
         register<QueueUpdatedEvent>("queue-updated", (event) => {
           setScreenshots(event.payload.screenshots || []);
@@ -143,6 +255,10 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
       for (const unlisten of unlisteners) {
         unlisten();
       }
@@ -153,13 +269,14 @@ export default function App() {
     const el = scrollContainerRef.current;
     if (!el || !stickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [answerText]);
+  }, [answerText, reasoningText]);
 
   useEffect(() => {
     const activeOpacity = showSettings
       ? draftConfig.window_opacity
       : config.window_opacity;
     applyOpacityCss(activeOpacity);
+    scheduleTransparencyRefresh();
   }, [config.window_opacity, draftConfig.window_opacity, showSettings]);
 
   const scheduleAutoResize = useMemo(() => {
@@ -207,10 +324,12 @@ export default function App() {
     scheduleAutoResize,
     showSettings,
     answerText,
+    reasoningText,
     screenshots.length,
     errorMsg,
     solveState,
     sessionInfo,
+    config.click_through,
   ]);
 
   useEffect(() => {
@@ -270,6 +389,16 @@ export default function App() {
       await invoke("regenerate_with_language", { language: newLang });
     } catch (err) {
       setErrorMsg(`切换语言失败: ${String(err)}`);
+    }
+  };
+
+  // Once enabled the overlay can no longer be clicked, so it is only ever turned off from outside:
+  // the global hotkey, or `/click-through` on the local HTTP API (Wayland).
+  const handleEnableClickThrough = async () => {
+    try {
+      await invoke("set_click_through", { enabled: true });
+    } catch (err) {
+      setErrorMsg(`开启鼠标穿透失败: ${String(err)}`);
     }
   };
 
@@ -343,9 +472,13 @@ export default function App() {
 
   const handleCopyFull = async () => {
     if (!answerText) return;
-    await navigator.clipboard.writeText(answerText);
-    setCopiedFull(true);
-    setTimeout(() => setCopiedFull(false), 1500);
+    try {
+      await navigator.clipboard.writeText(answerText);
+      setCopiedFull(true);
+      setTimeout(() => setCopiedFull(false), 1500);
+    } catch (err) {
+      setErrorMsg(`复制失败: ${String(err)}`);
+    }
   };
 
   const needsApiKey =
@@ -356,21 +489,29 @@ export default function App() {
 
   const isBusy = solveState === "capturing" || solveState === "streaming";
 
+  const clickThroughHotkeyActive =
+    !!config.hotkey_click_through.trim() &&
+    !!sessionInfo?.registered_hotkeys.some((h) => h.startsWith("鼠标穿透:"));
+  const clickThroughExitHint = clickThroughHotkeyActive
+    ? `按 ${config.hotkey_click_through} 关闭`
+    : `运行 curl "http://127.0.0.1:${config.http_port}/click-through?token=${config.http_token}" 关闭`;
+
   const activeOpacity = showSettings
     ? draftConfig.window_opacity
     : config.window_opacity;
 
   return (
-    <div className="app-shell">
-      {/* Draggable Titlebar: ONLY .titlebar-left carries data-tauri-drag-region so controls stay interactive */}
+    // Any blank area of the overlay (title bar, banners, screenshot strip, welcome card, padding)
+    // drags the window; controls and answer text keep their normal behaviour.
+    <div className="app-shell" onMouseDown={handleWindowDragStart}>
       <header className="titlebar" ref={headerRef}>
-        <div className="titlebar-left" data-tauri-drag-region>
-          <span className={`status-dot ${solveState}`} data-tauri-drag-region />
-          <span className="brand" data-tauri-drag-region>
+        <div className="titlebar-left">
+          <span className={`status-dot ${solveState}`} />
+          <span className="brand">
             ScreenSolver
           </span>
           {solveState !== "idle" && (
-            <span className="status-text" data-tauri-drag-region>
+            <span className="status-text">
               {STATUS_LABELS[solveState]}
             </span>
           )}
@@ -446,6 +587,15 @@ export default function App() {
           <button
             type="button"
             className="btn btn-icon"
+            onClick={() => void handleEnableClickThrough()}
+            title={`开启鼠标穿透：浮窗只做透明显示，点击和滚轮直接作用于下方窗口。开启后${clickThroughExitHint}`}
+          >
+            穿透
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-icon"
             onClick={() => {
               setDraftConfig(config);
               setTestResult(null);
@@ -468,6 +618,13 @@ export default function App() {
       </header>
 
       <div ref={bannerAreaRef}>
+        {/* Click-through: the overlay cannot be clicked, so say clearly how to get out of it */}
+        {config.click_through && (
+          <div className="banner banner-click-through">
+            <span>鼠标穿透中：点击和滚轮直接作用于下方窗口，{clickThroughExitHint}</span>
+          </div>
+        )}
+
         {/* Environment / Hotkey Warning */}
         {sessionInfo && sessionInfo.hotkey_warnings.length > 0 && !showSettings && (
           <div className="banner banner-warning">
@@ -502,7 +659,7 @@ export default function App() {
           <div className="shot-thumbs">
             {screenshots.map((shot, idx) => (
               <div className="shot-chip" key={`${shot.monitor_label}-${idx}`}>
-                <img src={shot.data_url} alt={`截图 ${idx + 1}`} />
+                <img src={shot.data_url} alt={`截图 ${idx + 1}`} draggable={false} />
                 <div className="shot-meta">
                   <div>#{idx + 1}</div>
                   <div>
@@ -535,7 +692,6 @@ export default function App() {
               type="button"
               className="btn"
               onClick={() => {
-                setAnswerText("");
                 void invoke("clear_session");
               }}
             >
@@ -671,15 +827,27 @@ export default function App() {
               </div>
             </div>
 
-            <div className="form-group">
-              <label>显示 / 隐藏浮窗快捷键</label>
-              <input
-                type="text"
-                value={draftConfig.hotkey_toggle}
-                onChange={(e) =>
-                  setDraftConfig({ ...draftConfig, hotkey_toggle: e.target.value })
-                }
-              />
+            <div className="form-row">
+              <div className="form-group">
+                <label>显示 / 隐藏浮窗快捷键</label>
+                <input
+                  type="text"
+                  value={draftConfig.hotkey_toggle}
+                  onChange={(e) =>
+                    setDraftConfig({ ...draftConfig, hotkey_toggle: e.target.value })
+                  }
+                />
+              </div>
+              <div className="form-group">
+                <label>鼠标穿透开关快捷键</label>
+                <input
+                  type="text"
+                  value={draftConfig.hotkey_click_through}
+                  onChange={(e) =>
+                    setDraftConfig({ ...draftConfig, hotkey_click_through: e.target.value })
+                  }
+                />
+              </div>
             </div>
 
             <div className="form-row">
@@ -719,6 +887,19 @@ export default function App() {
                     }
                   />
                   <span>始终悬浮在最上方 (Always on Top)</span>
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftConfig.click_through}
+                    onChange={(e) =>
+                      setDraftConfig({
+                        ...draftConfig,
+                        click_through: e.target.checked,
+                      })
+                    }
+                  />
+                  <span>鼠标穿透（保存后浮窗不再响应鼠标，用 {draftConfig.hotkey_click_through || "快捷键"} 关闭）</span>
                 </label>
               </div>
             </div>
@@ -778,12 +959,17 @@ export default function App() {
                 {sessionInfo?.desktop}) | 配置文件：{sessionInfo?.config_path}
               </div>
               <div style={{ marginTop: "6px" }}>
-                Linux Wayland 系统快捷键可绑定以下触发命令：
+                Linux Wayland 系统快捷键可绑定以下触发命令（需携带访问令牌，修改端口后需重启应用生效）：
               </div>
-              <code>curl -s http://127.0.0.1:{draftConfig.http_port}/solve</code>
+              {(["solve", "append", "toggle", "click-through"] as const).map((action) => (
+                <code key={action} style={{ display: "block" }}>
+                  curl -s "http://127.0.0.1:{draftConfig.http_port}/{action}?token=
+                  {draftConfig.http_token}"
+                </code>
+              ))}
             </div>
           </div>
-        ) : answerText ? (
+        ) : answerText || reasoningText ? (
           <div>
             <div className="answer-toolbar">
               <span className="answer-badge">
@@ -797,6 +983,14 @@ export default function App() {
                 {copiedFull ? "已复制全文 ✓" : "复制全文"}
               </button>
             </div>
+            {reasoningText && (
+              <details className="reasoning-block" open={!answerText}>
+                <summary>
+                  {answerText ? "思考过程" : "思考中…"}（{reasoningText.length} 字）
+                </summary>
+                <pre>{reasoningText}</pre>
+              </details>
+            )}
             <div
               className="markdown-body"
               dangerouslySetInnerHTML={{ __html: renderedHtml }}
@@ -820,6 +1014,9 @@ export default function App() {
 
               <kbd>{config.hotkey_toggle}</kbd>
               <span>显示 / 隐藏悬浮窗（窗内按 Esc 也可快速隐藏）</span>
+
+              <kbd>{config.hotkey_click_through}</kbd>
+              <span>开 / 关鼠标穿透（开启后点击直达下方窗口，浮窗只做透明显示）</span>
             </div>
 
             {needsApiKey && (

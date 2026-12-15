@@ -1,5 +1,31 @@
-import { Marked, type Tokens } from "marked";
-import hljs from "highlight.js";
+import { Marked, type RendererObject, type Tokens } from "marked";
+import hljs from "highlight.js/lib/core";
+import bash from "highlight.js/lib/languages/bash";
+import c from "highlight.js/lib/languages/c";
+import cpp from "highlight.js/lib/languages/cpp";
+import go from "highlight.js/lib/languages/go";
+import java from "highlight.js/lib/languages/java";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import plaintext from "highlight.js/lib/languages/plaintext";
+import python from "highlight.js/lib/languages/python";
+import rust from "highlight.js/lib/languages/rust";
+import sql from "highlight.js/lib/languages/sql";
+import typescript from "highlight.js/lib/languages/typescript";
+
+// Only bundle the grammars the solver actually produces (full highlight.js is ~1 MB).
+hljs.registerLanguage("bash", bash);
+hljs.registerLanguage("c", c);
+hljs.registerLanguage("cpp", cpp);
+hljs.registerLanguage("go", go);
+hljs.registerLanguage("java", java);
+hljs.registerLanguage("javascript", javascript);
+hljs.registerLanguage("json", json);
+hljs.registerLanguage("plaintext", plaintext);
+hljs.registerLanguage("python", python);
+hljs.registerLanguage("rust", rust);
+hljs.registerLanguage("sql", sql);
+hljs.registerLanguage("typescript", typescript);
 
 function escapeHtml(raw: string): string {
   return raw
@@ -22,7 +48,21 @@ function normalizeLanguage(lang?: string): string {
   return cleaned;
 }
 
-const renderer = {
+/** Returns the href only when it is a plain http(s) URL; anything else (javascript:, data:, file:...) is dropped. */
+function safeHttpUrl(href: string): string | null {
+  try {
+    const url = new URL(href);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+// Model output is untrusted (a screenshot can carry prompt-injection text), so:
+// - raw HTML is escaped,
+// - links never navigate the overlay webview: they render as inert text with the URL in a tooltip,
+// - images are never loaded (an external <img> would let the page exfiltrate data).
+const renderer: RendererObject = {
   code({ text, lang }: Tokens.Code): string {
     const normalized = normalizeLanguage(lang);
     const displayLang = (lang || "text").trim() || "text";
@@ -45,6 +85,16 @@ const renderer = {
   },
   html({ text }: Tokens.HTML | Tokens.Tag): string {
     return escapeHtml(text);
+  },
+  link({ href, tokens }: Tokens.Link): string {
+    const inner = this.parser.parseInline(tokens);
+    const safe = safeHttpUrl(href);
+    if (!safe) return inner;
+    return `<span class="md-link" title="${escapeHtml(safe)}">${inner}</span>`;
+  },
+  image({ href, text }: Tokens.Image): string {
+    const label = (text || href || "").trim();
+    return `<span class="md-image-placeholder">[图片${label ? `: ${escapeHtml(label)}` : ""}]</span>`;
   },
 };
 

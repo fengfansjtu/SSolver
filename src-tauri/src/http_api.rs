@@ -1,5 +1,8 @@
 use crate::config::{detect_session_type, AppConfig};
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -7,11 +10,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+pub const TOKEN_HEADER: &str = "x-screensolver-token";
+
 pub trait ActionDispatcher: Send + Sync + 'static {
     fn trigger_solve(&self);
     fn trigger_append(&self);
     fn trigger_clear(&self);
     fn trigger_toggle(&self);
+    fn trigger_click_through(&self);
 }
 
 #[derive(Clone)]
@@ -22,13 +28,69 @@ pub struct HttpState {
 }
 
 pub fn build_router(state: HttpState) -> Router {
-    Router::new()
-        .route("/health", get(handle_health))
+    // Every action route needs the token: without it, any web page open in the user's browser could
+    // fire `<img src="http://127.0.0.1:PORT/solve">` and silently capture + upload the screen.
+    let actions = Router::new()
         .route("/solve", get(handle_solve).post(handle_solve))
         .route("/append", get(handle_append).post(handle_append))
         .route("/clear", get(handle_clear).post(handle_clear))
         .route("/toggle", get(handle_toggle).post(handle_toggle))
+        .route(
+            "/click-through",
+            get(handle_click_through).post(handle_click_through),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+
+    Router::new()
+        .route("/health", get(handle_health))
+        .merge(actions)
         .with_state(state)
+}
+
+fn token_from_query(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="))
+}
+
+fn token_from_headers(headers: &HeaderMap) -> Option<&str> {
+    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok())
+}
+
+/// Constant-time comparison so the token cannot be probed byte by byte.
+fn tokens_match(given: &str, expected: &str) -> bool {
+    let (a, b) = (given.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn require_token(State(state): State<HttpState>, req: Request, next: Next) -> Response {
+    // Browsers attach Origin to cross-site fetch/form requests; legitimate callers (curl, desktop
+    // shortcut daemons) never do. Reject those outright even if a token leaked into a page.
+    if req.headers().contains_key("origin") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "cross-origin requests are not allowed" })),
+        )
+            .into_response();
+    }
+
+    let expected = state.config.read().await.http_token.clone();
+    let given = token_from_headers(req.headers()).or_else(|| token_from_query(req.uri().query()));
+    let authorized = !expected.is_empty() && given.is_some_and(|g| tokens_match(g, &expected));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "missing or invalid token: pass ?token=<http_token> or the X-ScreenSolver-Token header (see the settings panel)"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 async fn handle_health(State(state): State<HttpState>) -> Json<Value> {
@@ -62,6 +124,11 @@ async fn handle_toggle(State(state): State<HttpState>) -> Json<Value> {
     Json(json!({ "ok": true, "action": "toggle" }))
 }
 
+async fn handle_click_through(State(state): State<HttpState>) -> Json<Value> {
+    state.dispatcher.trigger_click_through();
+    Json(json!({ "ok": true, "action": "click-through" }))
+}
+
 pub fn spawn_http_server(state: HttpState) {
     let port = state.port;
     tauri::async_runtime::spawn(async move {
@@ -86,31 +153,46 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
-    struct NoopDispatcher;
-    impl ActionDispatcher for NoopDispatcher {
-        fn trigger_solve(&self) {}
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[derive(Default)]
+    struct CountingDispatcher {
+        solves: AtomicUsize,
+    }
+    impl ActionDispatcher for CountingDispatcher {
+        fn trigger_solve(&self) {
+            self.solves.fetch_add(1, Ordering::SeqCst);
+        }
         fn trigger_append(&self) {}
         fn trigger_clear(&self) {}
         fn trigger_toggle(&self) {}
+        fn trigger_click_through(&self) {}
+    }
+
+    fn router_with(dispatcher: Arc<CountingDispatcher>) -> Router {
+        let cfg = AppConfig {
+            http_token: TOKEN.to_string(),
+            ..AppConfig::default()
+        };
+        build_router(HttpState {
+            dispatcher,
+            config: Arc::new(RwLock::new(cfg)),
+            port: 18765,
+        })
+    }
+
+    async fn status_of(app: Router, req: Request<Body>) -> StatusCode {
+        app.oneshot(req).await.unwrap().status()
     }
 
     #[tokio::test]
     async fn health_endpoint_returns_expected_json() {
-        let state = HttpState {
-            dispatcher: Arc::new(NoopDispatcher),
-            config: Arc::new(RwLock::new(AppConfig::default())),
-            port: 18765,
-        };
-        let app = build_router(state);
+        let app = router_with(Arc::new(CountingDispatcher::default()));
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
 
@@ -120,5 +202,47 @@ mod tests {
         assert_eq!(json["status"], "ok");
         assert_eq!(json["port"], 18765);
         assert_eq!(json["language"], "C++");
+    }
+
+    #[tokio::test]
+    async fn action_routes_require_valid_token() {
+        let d = Arc::new(CountingDispatcher::default());
+
+        let no_token = Request::builder().uri("/solve").body(Body::empty()).unwrap();
+        assert_eq!(status_of(router_with(d.clone()), no_token).await, StatusCode::UNAUTHORIZED);
+
+        let bad = Request::builder()
+            .uri("/solve?token=deadbeef")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status_of(router_with(d.clone()), bad).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(d.solves.load(Ordering::SeqCst), 0);
+
+        let via_query = Request::builder()
+            .uri(format!("/solve?token={TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status_of(router_with(d.clone()), via_query).await, StatusCode::OK);
+
+        let via_header = Request::builder()
+            .method("POST")
+            .uri("/solve")
+            .header(TOKEN_HEADER, TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status_of(router_with(d.clone()), via_header).await, StatusCode::OK);
+        assert_eq!(d.solves.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn browser_origin_is_rejected_even_with_token() {
+        let d = Arc::new(CountingDispatcher::default());
+        let req = Request::builder()
+            .uri(format!("/solve?token={TOKEN}"))
+            .header("origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status_of(router_with(d.clone()), req).await, StatusCode::FORBIDDEN);
+        assert_eq!(d.solves.load(Ordering::SeqCst), 0);
     }
 }

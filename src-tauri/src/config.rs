@@ -14,10 +14,17 @@ pub struct AppConfig {
     pub hotkey_solve: String,
     pub hotkey_append: String,
     pub hotkey_toggle: String,
+    /// Toggles mouse click-through. While click-through is on the overlay cannot be clicked at
+    /// all, so this hotkey (or `/click-through` on the HTTP API) is the way to turn it back off.
+    pub hotkey_click_through: String,
     pub http_port: u16,
     pub extra_instruction: String,
     pub always_on_top: bool,
     pub window_opacity: f32,
+    /// When true the overlay ignores all mouse input: clicks and scrolling go to the window below.
+    pub click_through: bool,
+    /// Shared secret required by the local HTTP control API (`?token=` or `X-ScreenSolver-Token`).
+    pub http_token: String,
 }
 
 impl Default for AppConfig {
@@ -31,15 +38,27 @@ impl Default for AppConfig {
             hotkey_solve: "Alt+Shift+S".to_string(),
             hotkey_append: "Alt+Shift+A".to_string(),
             hotkey_toggle: "Alt+Shift+H".to_string(),
+            hotkey_click_through: "Alt+Shift+T".to_string(),
             http_port: 18765,
             extra_instruction: String::new(),
             always_on_top: true,
             window_opacity: 0.85,
+            click_through: false,
+            http_token: String::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Fills in a random HTTP API token when none is configured. Returns true if one was generated.
+    pub fn ensure_http_token(&mut self) -> bool {
+        if self.http_token.trim().len() >= 16 {
+            return false;
+        }
+        self.http_token = generate_token();
+        true
+    }
+
     pub fn clamped_opacity(&self) -> f32 {
         self.window_opacity.clamp(0.15, 1.0)
     }
@@ -68,6 +87,26 @@ pub struct SessionInfo {
     pub http_port: u16,
     pub config_path: String,
     pub has_env_api_key: bool,
+}
+
+/// 128-bit hex token. `RandomState` keys are seeded from the OS RNG, which is plenty for a
+/// localhost CSRF guard and avoids pulling in an extra crate.
+pub fn generate_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut out = String::with_capacity(32);
+    for salt in 0u64..2 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u32(std::process::id());
+        h.write_u64(salt);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -142,7 +181,21 @@ mod tests {
         assert_eq!(cfg.http_port, 18765);
         assert_eq!(cfg.hotkey_solve, "Alt+Shift+S");
         assert!(cfg.always_on_top);
+        assert!(!cfg.click_through);
+        assert_eq!(cfg.hotkey_click_through, "Alt+Shift+T");
         assert!((cfg.window_opacity - 0.85).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ensure_http_token_generates_once() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.ensure_http_token());
+        assert_eq!(cfg.http_token.len(), 32);
+        assert!(cfg.http_token.chars().all(|c| c.is_ascii_hexdigit()));
+        let first = cfg.http_token.clone();
+        assert!(!cfg.ensure_http_token());
+        assert_eq!(cfg.http_token, first);
+        assert_ne!(generate_token(), generate_token());
     }
 
     #[test]

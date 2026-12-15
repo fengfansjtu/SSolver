@@ -7,10 +7,13 @@ export interface AppConfig {
   hotkey_solve: string;
   hotkey_append: string;
   hotkey_toggle: string;
+  hotkey_click_through: string;
   http_port: number;
   extra_instruction: string;
   always_on_top: boolean;
   window_opacity: number;
+  click_through: boolean;
+  http_token: string;
 }
 
 export interface SessionInfo {
@@ -44,7 +47,12 @@ export interface SolveStatusEvent {
 export interface SolveChunkEvent {
   request_id: number;
   seq: number;
+  kind: "content" | "reasoning";
   delta: string;
+}
+
+export interface ClickThroughEvent {
+  enabled: boolean;
 }
 
 export interface QueueUpdatedEvent {

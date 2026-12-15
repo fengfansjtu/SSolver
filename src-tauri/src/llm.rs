@@ -4,13 +4,53 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+/// Read timeout between two chunks of the response body. Deliberately not a total-request timeout:
+/// long answers from slow/reasoning models can legitimately stream for several minutes.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Cap on the non-SSE body we keep around for the "proxy ignored stream=true" fallback.
+const MAX_NON_SSE_BODY: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEvent {
-    Delta(String),
+    Content(String),
+    Reasoning(String),
+    Finish(String),
+    Error(String),
     Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaKind {
+    Content,
+    Reasoning,
+}
+
+impl DeltaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeltaKind::Content => "content",
+            DeltaKind::Reasoning => "reasoning",
+        }
+    }
+}
+
+/// Shared client so repeated solves reuse pooled connections / TLS sessions.
+fn http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(STREAM_READ_TIMEOUT)
+        .build()
+        .context("Failed to build HTTP client")?;
+    Ok(CLIENT.get_or_init(|| client))
 }
 
 pub fn build_chat_completions_url(base_url: &str) -> String {
@@ -51,7 +91,11 @@ pub fn build_system_prompt(language: &str, extra_instruction: &str) -> String {
 ## 3. 复杂度分析\n\
 给出时间复杂度与空间复杂度。\n\n\
 ## 4. 参考代码 ({lang})\n\
-使用一个带语言标识的 Markdown 代码块给出完整、规范、带简明关键注释的 {lang} 参考代码。\n\n\
+使用一个带语言标识的 Markdown 代码块给出完整、带简明关键注释的 {lang} 参考代码。\n\n\
+解法与代码风格要求：\n\
+- 给出能通过本题数据范围的最简单、最直接的解法；有多种解法时优先选写法最短、最不易出错的那一种，不要为了炫技选择更复杂的算法。\n\
+- 不要过度防御编程：题目已保证的输入格式与取值范围无需再做校验、异常处理或额外的边界保护，不要添加与解题无关的封装、抽象或通用化设计。\n\
+- 代码保持精简，只保留解题必需的部分。\n\n\
 【情况 B：如果是单选 / 多选 / 判断 / 填空 / 概念问答题】\n\
 无需强行输出不适用的复杂度分析或空代码模板，直接按以下两段输出：\n\
 ## 1. 答案\n\
@@ -68,27 +112,130 @@ pub fn build_system_prompt(language: &str, extra_instruction: &str) -> String {
     prompt
 }
 
-pub fn parse_sse_line(raw_line: &str) -> Option<SseEvent> {
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Extracts a provider error from either `{"error": {"message": ..}}` or `{"error": ".."}`.
+fn extract_error(parsed: &Value) -> Option<String> {
+    let err = parsed.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    Some(
+        non_empty_str(err.get("message"))
+            .or_else(|| non_empty_str(Some(err)))
+            .unwrap_or_else(|| err.to_string()),
+    )
+}
+
+/// Returns the payload of an SSE `data:` line, or None for comments / blank / other fields.
+pub fn sse_data(raw_line: &str) -> Option<&str> {
     let line = raw_line.trim();
     if line.is_empty() || line.starts_with(':') {
         return None;
     }
-    let data = line.strip_prefix("data:")?.trim();
-    if data == "[DONE]" {
-        return Some(SseEvent::Done);
-    }
-    let parsed: Value = serde_json::from_str(data).ok()?;
-    let delta = parsed
-        .get("choices")?
-        .get(0)?
-        .get("delta")?;
+    Some(line.strip_prefix("data:")?.trim())
+}
 
-    if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-        if !content.is_empty() {
-            return Some(SseEvent::Delta(content.to_string()));
+/// Parses the JSON payload of one streaming chunk (`choices[0].delta`).
+pub fn parse_sse_data(data: &str) -> Vec<SseEvent> {
+    if data == "[DONE]" {
+        return vec![SseEvent::Done];
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(data) else {
+        return Vec::new();
+    };
+    if let Some(err) = extract_error(&parsed) {
+        return vec![SseEvent::Error(err)];
+    }
+    let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    if let Some(delta) = choice.get("delta") {
+        // DeepSeek / Qwen / vLLM use `reasoning_content`; OpenRouter / Ollama use `reasoning`.
+        if let Some(r) = non_empty_str(delta.get("reasoning_content"))
+            .or_else(|| non_empty_str(delta.get("reasoning")))
+        {
+            events.push(SseEvent::Reasoning(r));
+        }
+        if let Some(c) = non_empty_str(delta.get("content")) {
+            events.push(SseEvent::Content(c));
         }
     }
-    None
+    if let Some(reason) = non_empty_str(choice.get("finish_reason")) {
+        events.push(SseEvent::Finish(reason));
+    }
+    events
+}
+
+/// Parses a complete non-streaming chat completion (some relays ignore `stream: true`).
+/// Returns None when the body is not JSON at all.
+pub fn parse_full_response(body: &str) -> Option<Vec<SseEvent>> {
+    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
+    if let Some(err) = extract_error(&parsed) {
+        return Some(vec![SseEvent::Error(err)]);
+    }
+    let mut events = Vec::new();
+    if let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) {
+        if let Some(msg) = choice.get("message") {
+            if let Some(r) = non_empty_str(msg.get("reasoning_content"))
+                .or_else(|| non_empty_str(msg.get("reasoning")))
+            {
+                events.push(SseEvent::Reasoning(r));
+            }
+            if let Some(c) = non_empty_str(msg.get("content")) {
+                events.push(SseEvent::Content(c));
+            }
+        }
+        if let Some(reason) = non_empty_str(choice.get("finish_reason")) {
+            events.push(SseEvent::Finish(reason));
+        }
+    }
+    Some(events)
+}
+
+#[derive(Default)]
+struct StreamProgress {
+    received_content: bool,
+    received_reasoning: bool,
+    finish_reason: Option<String>,
+    done: bool,
+}
+
+fn apply_events<F>(events: Vec<SseEvent>, progress: &mut StreamProgress, on_delta: &mut F) -> Result<()>
+where
+    F: FnMut(DeltaKind, String),
+{
+    for ev in events {
+        match ev {
+            SseEvent::Content(text) => {
+                progress.received_content = true;
+                on_delta(DeltaKind::Content, text);
+            }
+            SseEvent::Reasoning(text) => {
+                progress.received_reasoning = true;
+                on_delta(DeltaKind::Reasoning, text);
+            }
+            SseEvent::Finish(reason) => progress.finish_reason = Some(reason),
+            SseEvent::Error(msg) => return Err(anyhow!("模型接口返回错误: {msg}")),
+            SseEvent::Done => progress.done = true,
+        }
+    }
+    Ok(())
+}
+
+fn finish_reason_note(reason: &str) -> Option<&'static str> {
+    match reason {
+        "length" | "max_tokens" => Some(
+            "\n\n> ⚠️ 输出已达到模型的最大长度限制，内容被截断。可在附加 Prompt 中要求精简输出，或换用输出上限更大的模型。\n",
+        ),
+        "content_filter" => Some("\n\n> ⚠️ 输出被模型服务的内容过滤策略中断。\n"),
+        _ => None,
+    }
 }
 
 pub async fn stream_solve<F>(
@@ -99,7 +246,7 @@ pub async fn stream_solve<F>(
     mut on_delta: F,
 ) -> Result<()>
 where
-    F: FnMut(String),
+    F: FnMut(DeltaKind, String),
 {
     if screenshots.is_empty() {
         return Err(anyhow!("没有可用的题目截图，请先截屏"));
@@ -166,13 +313,7 @@ where
     });
 
     let url = build_chat_completions_url(base_url);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .context("Failed to build HTTP client")?;
-
-    let mut req = client.post(&url).json(&payload);
+    let mut req = http_client()?.post(&url).json(&payload);
     if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
@@ -191,53 +332,91 @@ where
 
     let mut stream = resp.bytes_stream();
     let mut byte_buf: Vec<u8> = Vec::new();
-    let mut received_any = false;
+    let mut progress = StreamProgress::default();
+    let mut saw_sse_data = false;
+    let mut non_sse_body = String::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    let mut handle_line = |line: &str,
+                           progress: &mut StreamProgress,
+                           saw_sse_data: &mut bool,
+                           non_sse_body: &mut String|
+     -> Result<()> {
+        if let Some(data) = sse_data(line) {
+            *saw_sse_data = true;
+            apply_events(parse_sse_data(data), progress, &mut on_delta)
+        } else {
+            // Keep raw lines until we know whether this is SSE at all: a relay that ignored
+            // `stream: true` sends one (possibly pretty-printed, multi-line) JSON document.
+            if !*saw_sse_data && non_sse_body.len() < MAX_NON_SSE_BODY {
+                non_sse_body.push_str(line);
+            }
+            Ok(())
+        }
+    };
+
+    'read: while let Some(chunk_res) = stream.next().await {
         if active_counter.load(Ordering::SeqCst) != request_id {
             return Ok(());
         }
-        let chunk = chunk_res.context("读取模型流式响应失败")?;
+        let chunk = chunk_res.context("读取模型流式响应失败（网络中断或超过 120 秒无响应）")?;
         byte_buf.extend_from_slice(&chunk);
 
-        while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = byte_buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            match parse_sse_line(&line) {
-                Some(SseEvent::Delta(text)) => {
-                    received_any = true;
-                    on_delta(text);
-                }
-                Some(SseEvent::Done) => return Ok(()),
-                None => {}
+        let mut consumed = 0;
+        while let Some(rel) = byte_buf[consumed..].iter().position(|&b| b == b'\n') {
+            let end = consumed + rel + 1;
+            let line = String::from_utf8_lossy(&byte_buf[consumed..end]).into_owned();
+            consumed = end;
+            handle_line(&line, &mut progress, &mut saw_sse_data, &mut non_sse_body)?;
+            if progress.done {
+                break 'read;
+            }
+        }
+        byte_buf.drain(..consumed);
+    }
+
+    if active_counter.load(Ordering::SeqCst) != request_id {
+        return Ok(());
+    }
+
+    if !progress.done && !byte_buf.is_empty() {
+        let tail = String::from_utf8_lossy(&byte_buf).into_owned();
+        handle_line(&tail, &mut progress, &mut saw_sse_data, &mut non_sse_body)?;
+    }
+
+    if !saw_sse_data && !non_sse_body.trim().is_empty() {
+        match parse_full_response(&non_sse_body) {
+            Some(events) => apply_events(events, &mut progress, &mut on_delta)?,
+            None => {
+                let preview: String = non_sse_body.trim().chars().take(300).collect();
+                return Err(anyhow!("模型接口返回了无法识别的响应: {preview}"));
             }
         }
     }
 
-    if !byte_buf.is_empty() {
-        let tail = String::from_utf8_lossy(&byte_buf);
-        for line in tail.lines() {
-            if let Some(SseEvent::Delta(text)) = parse_sse_line(line) {
-                received_any = true;
-                on_delta(text);
-            }
-        }
-        // Handle non-streaming JSON fallback if a proxy ignored stream=true
-        if !received_any {
-            if let Ok(json_val) = serde_json::from_str::<Value>(tail.trim()) {
-                if let Some(content) = json_val
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c| c.get("message"))
-                    .and_then(|m| m.get("content"))
-                    .and_then(|v| v.as_str())
-                {
-                    if !content.is_empty() {
-                        on_delta(content.to_string());
-                    }
+    let finish = progress.finish_reason.as_deref().unwrap_or("");
+    if !progress.received_content {
+        if progress.received_reasoning {
+            return Err(anyhow!(
+                "模型只输出了思考过程，没有给出最终答案{}",
+                if finish.is_empty() {
+                    String::new()
+                } else {
+                    format!("（finish_reason = {finish}）")
                 }
-            }
+            ));
         }
+        return Err(anyhow!(
+            "模型没有返回任何内容，请确认所选模型支持图片输入{}",
+            if finish.is_empty() {
+                String::new()
+            } else {
+                format!("（finish_reason = {finish}）")
+            }
+        ));
+    }
+
+    if let Some(note) = finish_reason_note(finish) {
+        on_delta(DeltaKind::Content, note.to_string());
     }
 
     Ok(())
@@ -249,14 +428,10 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         return Err(anyhow!("请填写 API Base URL"));
     }
     let api_key = cfg.resolved_api_key();
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("Failed to build HTTP client")?;
+    let client = http_client()?;
 
     let models_url = build_models_url(base_url);
-    let mut req = client.get(&models_url);
+    let mut req = client.get(&models_url).timeout(TEST_TIMEOUT);
     if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
@@ -289,7 +464,7 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "ping"}]
     });
-    let mut req = client.post(&chat_url).json(&probe);
+    let mut req = client.post(&chat_url).json(&probe).timeout(TEST_TIMEOUT);
     if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
@@ -334,17 +509,73 @@ mod tests {
         );
     }
 
+    fn parse_line(line: &str) -> Vec<SseEvent> {
+        sse_data(line).map(parse_sse_data).unwrap_or_default()
+    }
+
     #[test]
     fn parse_sse_line_parses_delta_and_done() {
         let chunk = r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"Hello "}}]}"#;
-        assert_eq!(parse_sse_line(chunk), Some(SseEvent::Delta("Hello ".into())));
+        assert_eq!(parse_line(chunk), vec![SseEvent::Content("Hello ".into())]);
 
         let empty_delta = r#"data: {"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
-        assert_eq!(parse_sse_line(empty_delta), None);
+        assert!(parse_line(empty_delta).is_empty());
 
-        assert_eq!(parse_sse_line("data: [DONE]"), Some(SseEvent::Done));
-        assert_eq!(parse_sse_line(": keep-alive"), None);
-        assert_eq!(parse_sse_line(""), None);
+        assert_eq!(parse_line("data: [DONE]"), vec![SseEvent::Done]);
+        assert!(parse_line(": keep-alive").is_empty());
+        assert!(parse_line("").is_empty());
+        assert_eq!(sse_data("event: message"), None);
+    }
+
+    #[test]
+    fn parse_sse_handles_reasoning_finish_and_errors() {
+        let reasoning = r#"data: {"choices":[{"delta":{"reasoning_content":"think","content":null}}]}"#;
+        assert_eq!(parse_line(reasoning), vec![SseEvent::Reasoning("think".into())]);
+
+        let openrouter = r#"data: {"choices":[{"delta":{"reasoning":"hmm"}}]}"#;
+        assert_eq!(parse_line(openrouter), vec![SseEvent::Reasoning("hmm".into())]);
+
+        let finish = r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":"length"}]}"#;
+        assert_eq!(
+            parse_line(finish),
+            vec![SseEvent::Content("x".into()), SseEvent::Finish("length".into())]
+        );
+
+        let err = r#"data: {"error":{"message":"rate limited","type":"rate_limit"}}"#;
+        assert_eq!(parse_line(err), vec![SseEvent::Error("rate limited".into())]);
+    }
+
+    #[test]
+    fn full_response_fallback_parses_pretty_json() {
+        let body = "{\n  \"choices\": [\n    {\"message\": {\"content\": \"answer\"}, \"finish_reason\": \"stop\"}\n  ]\n}\n";
+        assert_eq!(
+            parse_full_response(body),
+            Some(vec![SseEvent::Content("answer".into()), SseEvent::Finish("stop".into())])
+        );
+        assert_eq!(
+            parse_full_response(r#"{"error":"bad key"}"#),
+            Some(vec![SseEvent::Error("bad key".into())])
+        );
+        assert_eq!(parse_full_response("<html>502</html>"), None);
+    }
+
+    #[test]
+    fn apply_events_stops_on_error_and_tracks_progress() {
+        let mut got = Vec::new();
+        let mut progress = StreamProgress::default();
+        let mut cb = |k: DeltaKind, t: String| got.push((k, t));
+        apply_events(
+            vec![SseEvent::Reasoning("r".into()), SseEvent::Content("c".into())],
+            &mut progress,
+            &mut cb,
+        )
+        .unwrap();
+        assert!(progress.received_content && progress.received_reasoning);
+        assert!(apply_events(vec![SseEvent::Error("boom".into())], &mut progress, &mut cb).is_err());
+        assert_eq!(
+            got,
+            vec![(DeltaKind::Reasoning, "r".into()), (DeltaKind::Content, "c".into())]
+        );
     }
 
     #[test]
@@ -352,6 +583,9 @@ mod tests {
         let cpp = build_system_prompt("C++", "");
         assert!(cpp.contains("参考代码 (C++)"));
         assert!(cpp.contains("C++ 参考代码"));
+
+        assert!(cpp.contains("不要过度防御编程"));
+        assert!(cpp.contains("最简单"));
 
         let py = build_system_prompt("Python", "只用标准库");
         assert!(py.contains("参考代码 (Python)"));

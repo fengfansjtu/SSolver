@@ -30,21 +30,31 @@
 | `Alt+Shift+S` | **全屏解题** | 自动隐藏本窗口 → 截取当前显示器 → 识别并输出思路与代码 |
 | `Alt+Shift+A` | **追加截屏** | 暂存当前屏幕截图，适合长题滚屏分段截取 |
 | `Alt+Shift+H` | **显示 / 隐藏** | 切换浮窗显示状态（窗口聚焦时按 `Esc` 也可快速隐藏） |
+| `Alt+Shift+T` | **鼠标穿透** | 开 / 关鼠标穿透：开启后浮窗只做透明显示，点击与滚轮直接作用于下方窗口 |
+
+> 鼠标穿透开启后浮窗无法再被点击（也无法拖动），只能用 `Alt+Shift+T` 或 HTTP 接口 `/click-through` 关闭。也可点标题栏「穿透」按钮或在设置中勾选开启，状态会保存到配置中。
 
 ### Linux Wayland 系统快捷键触发方式
 
-Wayland 桌面安全策略会阻止后台程序直接注册全局快捷键。可在 GNOME / KDE / Hyprland 的「系统快捷键设置」中绑定以下命令：
+Wayland 桌面安全策略会阻止后台程序直接注册全局快捷键。可在 GNOME / KDE / Hyprland 的「系统快捷键设置」中绑定以下命令。
+
+为防止任意网页通过 `<img src="http://127.0.0.1:18765/solve">` 之类的请求在后台偷偷触发截屏，除 `/health` 外的接口都需要携带**访问令牌**。令牌在首次启动时自动生成并保存在配置文件的 `http_token` 字段，「设置」面板底部会直接给出带令牌的完整命令，复制即可：
 
 ```bash
 # 全屏解题
-curl -s http://127.0.0.1:18765/solve
+curl -s "http://127.0.0.1:18765/solve?token=<http_token>"
 
 # 追加截屏（长题拼接）
-curl -s http://127.0.0.1:18765/append
+curl -s "http://127.0.0.1:18765/append?token=<http_token>"
 
 # 显示 / 隐藏浮窗
-curl -s http://127.0.0.1:18765/toggle
+curl -s "http://127.0.0.1:18765/toggle?token=<http_token>"
+
+# 开 / 关鼠标穿透
+curl -s "http://127.0.0.1:18765/click-through?token=<http_token>"
 ```
+
+也可以用请求头传令牌：`curl -s -H "X-ScreenSolver-Token: <http_token>" http://127.0.0.1:18765/solve`。带 `Origin` 头的请求（即来自浏览器网页的请求）一律拒绝。修改端口后需重启应用生效。
 
 > Wayland 环境下请按桌面环境安装对应截屏命令之一：`grim`（wlroots / Hyprland / Sway）、`spectacle`（KDE Plasma）或 `gnome-screenshot`（GNOME）。
 
@@ -74,6 +84,15 @@ npm run tauri:dev
 ```bash
 npm install
 npm run tauri:build
+```
+
+### 4. 通过 GitHub Actions 发布
+
+推送与 `src-tauri/tauri.conf.json` 中 `version` 一致的标签即可在 Linux 与 Windows 上自动编译，并生成带安装包的 Release 草稿（在仓库 Releases 页面确认后发布）：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ---
