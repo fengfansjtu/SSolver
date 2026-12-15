@@ -29,7 +29,9 @@ impl ForegroundGuard {
         }
     }
 
-    pub fn restore(&self) {
+    /// Gives focus back only when the overlay (`overlay_hwnd`, 0 on other platforms) took it. If
+    /// the user switched to some other window during the capture, that choice is left alone.
+    pub fn restore(&self, overlay_hwnd: isize) {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::Foundation::HWND;
@@ -37,14 +39,16 @@ impl ForegroundGuard {
                 GetForegroundWindow, SetForegroundWindow,
             };
             let previous = self.previous as HWND;
-            if previous.is_null() {
+            if previous.is_null() || overlay_hwnd == 0 || self.previous == overlay_hwnd {
                 return;
             }
             unsafe {
-                if GetForegroundWindow() != previous {
+                if GetForegroundWindow() as isize == overlay_hwnd {
                     SetForegroundWindow(previous);
                 }
             }
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = overlay_hwnd;
     }
 }

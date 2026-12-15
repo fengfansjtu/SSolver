@@ -11,7 +11,7 @@ import {
   type AppConfig,
   type CapturedImage,
   type ClickThroughEvent,
-  type QueueUpdatedEvent,
+  type ShotsUpdatedEvent,
   type SessionInfo,
   type SolveChunkEvent,
   type SolveState,
@@ -123,7 +123,9 @@ export default function App() {
   const [draftConfig, setDraftConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
   const [solveState, setSolveState] = useState<SolveState>("idle");
-  const [screenshots, setScreenshots] = useState<CapturedImage[]>([]);
+  const [solvedShots, setSolvedShots] = useState<CapturedImage[]>([]);
+  const [pendingShots, setPendingShots] = useState<CapturedImage[]>([]);
+  const shotsVersionRef = useRef(0);
   const [answerText, setAnswerText] = useState("");
   const [reasoningText, setReasoningText] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -256,9 +258,14 @@ export default function App() {
           setConfig((prev) => ({ ...prev, click_through: enabled }));
           setDraftConfig((prev) => ({ ...prev, click_through: enabled }));
         }),
-        register<QueueUpdatedEvent>("queue-updated", (event) => {
-          setScreenshots(event.payload.screenshots || []);
-          setErrorMsg(event.payload.error ?? null);
+        register<ShotsUpdatedEvent>("shots-updated", (event) => {
+          const p = event.payload;
+          // A snapshot older than one already shown (e.g. a late append after clear): drop it.
+          if (p.version <= shotsVersionRef.current) return;
+          shotsVersionRef.current = p.version;
+          setSolvedShots(p.solved || []);
+          setPendingShots(p.pending || []);
+          if (p.error) setErrorMsg(p.error);
         }),
       ]);
     })();
@@ -335,7 +342,8 @@ export default function App() {
     showSettings,
     answerText,
     reasoningText,
-    screenshots.length,
+    solvedShots.length,
+    pendingShots.length,
     errorMsg,
     solveState,
     sessionInfo,
@@ -715,14 +723,29 @@ export default function App() {
       </div>
 
       {/* Screenshot Queue Strip */}
-      {screenshots.length > 0 && !showSettings && (
+      {(solvedShots.length > 0 || pendingShots.length > 0) && !showSettings && (
         <div className="shot-strip" ref={shotStripRef}>
           <div className="shot-thumbs">
-            {screenshots.map((shot, idx) => (
-              <div className="shot-chip" key={`${shot.monitor_label}-${idx}`}>
-                <img src={shot.data_url} alt={`截图 ${idx + 1}`} draggable={false} />
+            {solvedShots.map((shot, idx) => (
+              <div className="shot-chip" key={`solved-${idx}`} title="当前题目已发送的截图">
+                <img src={shot.data_url} alt={`当前题截图 ${idx + 1}`} draggable={false} />
                 <div className="shot-meta">
-                  <div>#{idx + 1}</div>
+                  <div>当前 #{idx + 1}</div>
+                  <div>
+                    {shot.width}×{shot.height}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {pendingShots.map((shot, idx) => (
+              <div
+                className="shot-chip shot-chip-pending"
+                key={`pending-${idx}`}
+                title="已追加、尚未发送的截图：点「发送追加」或再按解题快捷键时一起发送"
+              >
+                <img src={shot.data_url} alt={`待发送截图 ${idx + 1}`} draggable={false} />
+                <div className="shot-meta">
+                  <div>待发送 #{idx + 1}</div>
                   <div>
                     {shot.width}×{shot.height}
                   </div>
@@ -731,6 +754,17 @@ export default function App() {
             ))}
           </div>
           <div className="shot-actions">
+            {pendingShots.length > 0 && solveState !== "streaming" && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={solveState === "capturing"}
+                onClick={() => void invoke("solve_pending")}
+                title="把已追加的截图作为新题目发送（不再额外截屏）"
+              >
+                发送追加 ({pendingShots.length})
+              </button>
+            )}
             {solveState === "streaming" ? (
               <button
                 type="button"
@@ -739,16 +773,16 @@ export default function App() {
               >
                 停止生成
               </button>
-            ) : (
+            ) : solvedShots.length > 0 ? (
               <button
                 type="button"
                 className="btn"
                 onClick={() => void invoke("regenerate_with_language", { language: config.language })}
-                title={`使用 ${config.language} 重新分析当前截图`}
+                title={`使用 ${config.language} 重新分析当前题目的截图（不含待发送的追加截图）`}
               >
                 重生成
               </button>
-            )}
+            ) : null}
             <button
               type="button"
               className="btn"

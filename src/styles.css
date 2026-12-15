@@ -314,6 +314,12 @@ button.btn-pinned {
   border: 1px solid #303a4b;
 }
 
+/* Appended but not sent yet: dashed outline so it reads as "queued", not part of the answer. */
+.shot-chip-pending {
+  border-style: dashed;
+  border-color: var(--accent, #6aa1ff);
+}
+
 .shot-meta {
   font-size: 11px;
   color: var(--text-muted);

@@ -26,7 +26,6 @@ use tokio::sync::{Mutex, RwLock};
 struct SolveStatusPayload {
     request_id: u64,
     state: String,
-    screenshots: Vec<CapturedImage>,
     language: String,
     error: Option<String>,
 }
@@ -45,23 +44,51 @@ struct ClickThroughPayload {
     enabled: bool,
 }
 
+/// Snapshot of both screenshot lists. `version` grows with every change, so the UI can drop a
+/// snapshot that arrives after a newer one (e.g. a late append racing a clear).
 #[derive(Debug, Clone, Serialize)]
-struct QueueUpdatedPayload {
-    /// The pending (not yet solved) screenshot queue.
-    screenshots: Vec<CapturedImage>,
+struct ShotsPayload {
+    version: u64,
+    pending: Vec<CapturedImage>,
+    solved: Vec<CapturedImage>,
     error: Option<String>,
+}
+
+/// Both screenshot lists sit behind one lock, so clear / append / solve each check and change
+/// them in a single step: nothing can slip in between "is this still valid?" and the change.
+#[derive(Default)]
+pub struct ShotQueues {
+    /// Added with "append" and not sent to the model yet; the next solve sends them.
+    pub pending: Vec<CapturedImage>,
+    /// Sent with the most recent solve; "regenerate" and the language switch reuse exactly these.
+    /// Kept apart from `pending` so a solve started while another is still streaming never drags
+    /// the previous question's screenshots into the new request.
+    pub solved: Vec<CapturedImage>,
+    pub version: u64,
+    /// Bumped by "clear": an append whose capture started before it is discarded.
+    pub clear_epoch: u64,
+}
+
+impl ShotQueues {
+    /// Records a change and emits the new snapshot. Called with the lock held, so snapshots go
+    /// out in version order.
+    fn publish(&mut self, app: &AppHandle, error: Option<String>) {
+        self.version += 1;
+        let _ = app.emit(
+            "shots-updated",
+            ShotsPayload {
+                version: self.version,
+                pending: self.pending.clone(),
+                solved: self.solved.clone(),
+                error,
+            },
+        );
+    }
 }
 
 pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
-    /// Screenshots queued with "append" that have not been sent to the model yet.
-    pub pending_shots: Mutex<Vec<CapturedImage>>,
-    /// Screenshots of the most recent solve; regenerate / language switch reuse them.
-    /// Kept apart from `pending_shots` so a solve started while another is still streaming never
-    /// drags the previous question's screenshots into the new request.
-    pub solved_shots: Mutex<Vec<CapturedImage>>,
-    /// Bumped by "clear" so an append capture that finishes afterwards is discarded.
-    pub clear_epoch: AtomicU64,
+    pub shots: Mutex<ShotQueues>,
     /// Set while the overlay is hidden for a screen grab; a second trigger in that window would
     /// re-show the overlay mid-capture (and get it into the screenshot), so it is ignored.
     pub capturing: Arc<AtomicBool>,
@@ -101,7 +128,6 @@ fn emit_status(
     app: &AppHandle,
     request_id: u64,
     state: &str,
-    screenshots: Vec<CapturedImage>,
     language: &str,
     error: Option<String>,
 ) {
@@ -110,7 +136,6 @@ fn emit_status(
         SolveStatusPayload {
             request_id,
             state: state.to_string(),
-            screenshots,
             language: language.to_string(),
             error,
         },
@@ -323,7 +348,11 @@ async fn capture_with_hidden_overlay(
             cfg.click_through,
             ShowMode::Passive,
         );
-        foreground.restore();
+        #[cfg(target_os = "windows")]
+        let overlay_hwnd = w.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        #[cfg(not(target_os = "windows"))]
+        let overlay_hwnd = 0;
+        foreground.restore(overlay_hwnd);
     }
 
     match capture_res {
@@ -351,14 +380,7 @@ async fn run_solve_pipeline(
         handle.abort();
     }
 
-    emit_status(
-        &app,
-        req_id,
-        "streaming",
-        screenshots.clone(),
-        &cfg.language,
-        None,
-    );
+    emit_status(&app, req_id, "streaming", &cfg.language, None);
 
     let counter = state.request_counter.clone();
     let app_for_task = app.clone();
@@ -378,7 +400,9 @@ async fn run_solve_pipeline(
             );
         };
         let res = match cfg.provider.as_str() {
-            "agy_cli" => agy::stream_solve_agy(&cfg, &screenshots, req_id, &counter, emit_delta).await,
+            "agy_cli" => {
+                agy::stream_solve_agy(&cfg, &screenshots, req_id, &counter, emit_delta).await
+            }
             _ => llm::stream_solve(&cfg, &screenshots, req_id, &counter, emit_delta).await,
         };
 
@@ -386,19 +410,11 @@ async fn run_solve_pipeline(
             return;
         }
         match res {
-            Ok(()) => emit_status(
-                &app_for_task,
-                req_id,
-                "done",
-                screenshots,
-                &cfg.language,
-                None,
-            ),
+            Ok(()) => emit_status(&app_for_task, req_id, "done", &cfg.language, None),
             Err(err) => emit_status(
                 &app_for_task,
                 req_id,
                 "error",
-                screenshots,
                 &cfg.language,
                 Some(format!("{err:#}")),
             ),
@@ -418,40 +434,61 @@ pub async fn trigger_capture_and_solve(app: AppHandle) {
     // A new question starts now: the previous answer (possibly still streaming) is cancelled
     // before the screen is grabbed, and nothing it emits afterwards reaches the UI.
     let req_id = begin_request(&state).await;
-    let queued = state.pending_shots.lock().await.clone();
-    emit_status(&app, req_id, "capturing", queued, &cfg.language, None);
+    emit_status(&app, req_id, "capturing", &cfg.language, None);
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
     drop(capture_guard);
 
-    if !is_current_request(&state, req_id) {
-        return; // cleared or superseded while the screen was being captured
-    }
-
-    match captured {
-        Ok(img) => {
-            // This question = the appended pages + this capture. The append queue is consumed.
-            let shots = {
-                let mut pending = state.pending_shots.lock().await;
-                let mut shots = std::mem::take(&mut *pending);
-                shots.push(img);
-                shots
-            };
-            *state.solved_shots.lock().await = shots.clone();
-            run_solve_pipeline(app, shots, cfg, req_id).await;
-        }
+    let img = match captured {
+        Ok(img) => img,
         Err(err) => {
-            let queued = state.pending_shots.lock().await.clone();
-            emit_status(
-                &app,
-                req_id,
-                "error",
-                queued,
-                &cfg.language,
-                Some(format!("截屏失败：{err:#}")),
-            );
+            if is_current_request(&state, req_id) {
+                emit_status(
+                    &app,
+                    req_id,
+                    "error",
+                    &cfg.language,
+                    Some(format!("截屏失败：{err:#}")),
+                );
+            }
+            return;
         }
+    };
+
+    // This question = the appended pages + this capture; the append queue is consumed.
+    let shots = {
+        let mut q = state.shots.lock().await;
+        if !is_current_request(&state, req_id) {
+            return; // cleared or superseded while the screen was being captured
+        }
+        let mut shots = std::mem::take(&mut q.pending);
+        shots.push(img);
+        q.solved = shots.clone();
+        q.publish(&app, None);
+        shots
+    };
+    run_solve_pipeline(app, shots, cfg, req_id).await;
+}
+
+/// Sends the appended screenshots as a new question, without taking another capture.
+pub async fn solve_pending_shots(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if state.shots.lock().await.pending.is_empty() {
+        return;
     }
+    let cfg = state.config.read().await.clone();
+    let req_id = begin_request(&state).await;
+    let shots = {
+        let mut q = state.shots.lock().await;
+        if q.pending.is_empty() || !is_current_request(&state, req_id) {
+            return;
+        }
+        let shots = std::mem::take(&mut q.pending);
+        q.solved = shots.clone();
+        q.publish(&app, None);
+        shots
+    };
+    run_solve_pipeline(app, shots, cfg, req_id).await;
 }
 
 pub async fn trigger_append_capture(app: AppHandle) {
@@ -460,38 +497,38 @@ pub async fn trigger_append_capture(app: AppHandle) {
         return;
     };
     let cfg = state.config.read().await.clone();
-    let epoch = state.clear_epoch.load(Ordering::SeqCst);
+    let epoch = state.shots.lock().await.clear_epoch;
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
     drop(capture_guard);
 
-    if state.clear_epoch.load(Ordering::SeqCst) != epoch {
+    // Checked and changed under the same lock, so a clear cannot slip in between.
+    let mut q = state.shots.lock().await;
+    if q.clear_epoch != epoch {
         return; // "clear" was pressed while capturing
     }
-
-    let (screenshots, error) = match captured {
-        Ok(img) => {
-            let mut pending = state.pending_shots.lock().await;
-            pending.push(img);
-            (pending.clone(), None)
-        }
-        Err(err) => (
-            state.pending_shots.lock().await.clone(),
-            Some(format!("追加截屏失败：{err:#}")),
-        ),
-    };
     // Appending never touches the answer that may still be streaming for the previous question.
-    let _ = app.emit("queue-updated", QueueUpdatedPayload { screenshots, error });
+    match captured {
+        Ok(img) => {
+            q.pending.push(img);
+            q.publish(&app, None);
+        }
+        Err(err) => q.publish(&app, Some(format!("追加截屏失败：{err:#}"))),
+    }
 }
 
 pub async fn perform_clear_session(app: &AppHandle) {
     let state = app.state::<AppState>();
     let req_id = begin_request(&state).await;
-    state.clear_epoch.fetch_add(1, Ordering::SeqCst);
-    state.pending_shots.lock().await.clear();
-    state.solved_shots.lock().await.clear();
+    {
+        let mut q = state.shots.lock().await;
+        q.clear_epoch += 1;
+        q.pending.clear();
+        q.solved.clear();
+        q.publish(app, None);
+    }
     let lang = state.config.read().await.language.clone();
-    emit_status(app, req_id, "idle", Vec::new(), &lang, None);
+    emit_status(app, req_id, "idle", &lang, None);
 }
 
 pub fn trigger_toggle_window(app: &AppHandle) {
@@ -701,7 +738,7 @@ async fn regenerate_with_language(
 ) -> Result<(), String> {
     let cfg = update_config(&state, |c| c.language = language).await?;
 
-    let shots = state.solved_shots.lock().await.clone();
+    let shots = state.shots.lock().await.solved.clone();
     if shots.is_empty() {
         return Ok(());
     }
@@ -714,12 +751,17 @@ async fn regenerate_with_language(
 }
 
 #[tauri::command]
+async fn solve_pending(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn(solve_pending_shots(app));
+    Ok(())
+}
+
+#[tauri::command]
 async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     // A new id marks the stopped stream stale; "done" under that id keeps the partial answer.
     let req_id = begin_request(&state).await;
-    let shots = state.solved_shots.lock().await.clone();
     let lang = state.config.read().await.language.clone();
-    emit_status(&app, req_id, "done", shots, &lang, None);
+    emit_status(&app, req_id, "done", &lang, None);
     Ok(())
 }
 
@@ -846,9 +888,7 @@ pub fn run() {
 
     let app_state = AppState {
         config: shared_config.clone(),
-        pending_shots: Mutex::new(Vec::new()),
-        solved_shots: Mutex::new(Vec::new()),
-        clear_epoch: AtomicU64::new(0),
+        shots: Mutex::new(ShotQueues::default()),
         capturing: Arc::new(AtomicBool::new(false)),
         request_counter: Arc::new(AtomicU64::new(0)),
         active_task: Arc::new(Mutex::new(None)),
@@ -870,6 +910,7 @@ pub fn run() {
             capture_and_solve,
             append_capture,
             regenerate_with_language,
+            solve_pending,
             stop_generation,
             clear_session,
             test_api_connection,

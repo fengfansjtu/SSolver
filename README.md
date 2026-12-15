@@ -66,7 +66,7 @@ curl -s "http://127.0.0.1:18765/click-through?token=<http_token>"
 
 ### 1. 环境准备
 
-- **Rust**（`rustc` / `cargo`）与 **Node.js**（`^20.19.0` 或 `>=22.12.0`，Vite 8 的要求）
+- **Rust**（`rustc` / `cargo`）与 **Node.js**（`>=22.12.0`：Vite 8 的要求，且 `npm test` 用到的 `--experimental-strip-types` 在 Node 20 上不可用；仓库根目录的 `.nvmrc` 已指定 22）
 - **Linux（Ubuntu / Debian）系统依赖**：
   ```bash
   sudo apt-get update

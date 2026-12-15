@@ -181,19 +181,27 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
     let backup = backup_path(path);
     let (config, dropped) = salvage_config(&text);
     match fs::write(&backup, &bytes) {
-        Ok(()) => LoadedConfig {
-            config,
-            warning: Some(format!(
-                "配置文件解析失败（{parse_err}）。原文件已备份到 {}；已保留可识别的设置，以下字段恢复为默认值：{}",
-                backup.display(),
-                if dropped.is_empty() {
-                    "无".to_string()
-                } else {
-                    dropped.join("、")
-                }
-            )),
-            persist: true,
-        },
+        Ok(()) => {
+            // The original is safe in the backup, so write the repaired config back once: the next
+            // launch then reads a valid file instead of backing up and warning all over again.
+            let repaired = match save_config_to(path, &config) {
+                Ok(()) => String::new(),
+                Err(e) => format!("（写回修复后的配置失败：{e:#}，下次启动仍会提示）"),
+            };
+            LoadedConfig {
+                config,
+                warning: Some(format!(
+                    "配置文件解析失败（{parse_err}）。原文件已备份到 {}；已保留可识别的设置，以下字段恢复为默认值：{}{repaired}",
+                    backup.display(),
+                    if dropped.is_empty() {
+                        "无".to_string()
+                    } else {
+                        dropped.join("、")
+                    }
+                )),
+                persist: true,
+            }
+        }
         Err(e) => LoadedConfig {
             config,
             warning: Some(format!(
@@ -375,6 +383,31 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repaired_config_is_written_back_so_the_next_launch_is_clean() {
+        let dir = temp_dir("repair-once");
+        let path = dir.join("config.json");
+        let original = r#"{"language":"Python","http_token":"abc123","http_port":"oops"}"#;
+        fs::write(&path, original).unwrap();
+
+        let first = load_config_from(&path);
+        assert!(first.warning.is_some());
+
+        let second = load_config_from(&path);
+        assert!(second.warning.is_none(), "{:?}", second.warning);
+        assert_eq!(second.config.language, "Python");
+        assert_eq!(second.config.http_token, "abc123");
+        assert_eq!(second.config.http_port, AppConfig::default().http_port);
+
+        let backups = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
+            .count();
+        assert_eq!(backups, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

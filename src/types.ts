@@ -51,7 +51,6 @@ export type SolveState = "idle" | "capturing" | "streaming" | "done" | "error";
 export interface SolveStatusEvent {
   request_id: number;
   state: SolveState;
-  screenshots: CapturedImage[];
   language: string;
   error: string | null;
 }
@@ -67,8 +66,13 @@ export interface ClickThroughEvent {
   enabled: boolean;
 }
 
-export interface QueueUpdatedEvent {
-  screenshots: CapturedImage[];
+/** Snapshot of both screenshot lists ("shots-updated"); `version` only grows. */
+export interface ShotsUpdatedEvent {
+  version: number;
+  /** Appended, not sent yet: the next solve (or "发送追加") sends them. */
+  pending: CapturedImage[];
+  /** Sent with the most recent solve; "重生成" re-sends exactly these. */
+  solved: CapturedImage[];
   error: string | null;
 }
 

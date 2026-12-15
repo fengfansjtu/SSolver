@@ -215,7 +215,9 @@ pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>>
     if !output.status.success() && models.is_empty() {
         let msg = stderr.trim();
         if msg.to_lowercase().contains("authentication") || msg.to_lowercase().contains("login") {
-            return Err(anyhow!("本机 agy CLI 尚未登录，请先在终端运行 `agy login` 完成认证"));
+            return Err(anyhow!(
+                "本机 agy CLI 尚未登录，请先在终端运行 `agy login` 完成认证"
+            ));
         }
         return Err(anyhow!(
             "agy models 执行失败 (exit {:?}): {}",
@@ -228,9 +230,8 @@ pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>>
 }
 
 pub async fn test_agy_connection(cfg: &AppConfig) -> Result<String> {
-    let bin = resolve_agy_binary(&cfg.agy_cli_path).ok_or_else(|| {
-        anyhow!("未找到本机 agy CLI（当前路径配置：{}）", cfg.agy_cli_path)
-    })?;
+    let bin = resolve_agy_binary(&cfg.agy_cli_path)
+        .ok_or_else(|| anyhow!("未找到本机 agy CLI（当前路径配置：{}）", cfg.agy_cli_path))?;
     let models = list_agy_models(&cfg.agy_cli_path).await?;
     Ok(format!(
         "本机 agy CLI 可用 ({})，已获取 {} 个模型",
@@ -254,7 +255,10 @@ where
     }
 
     let bin = resolve_agy_binary(&cfg.agy_cli_path).ok_or_else(|| {
-        anyhow!("未找到本机 agy CLI（当前路径配置：{}），请先安装或在设置中指定路径", cfg.agy_cli_path)
+        anyhow!(
+            "未找到本机 agy CLI（当前路径配置：{}），请先安装或在设置中指定路径",
+            cfg.agy_cli_path
+        )
     })?;
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -291,18 +295,17 @@ where
 
     let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
     let mut cmd = configure_command(&bin);
-    cmd.current_dir(&tmp_dir)
-        .args([
-            "-p",
-            &prompt,
-            "--add-dir",
-            &tmp_dir_str,
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-            "--print-timeout",
-            "120s",
-        ]);
+    cmd.current_dir(&tmp_dir).args([
+        "-p",
+        &prompt,
+        "--add-dir",
+        &tmp_dir_str,
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--print-timeout",
+        "120s",
+    ]);
 
     let model = cfg.agy_model.trim();
     if !model.is_empty() {
@@ -336,11 +339,7 @@ where
     let mut received_any = false;
     let mut got_success = false;
 
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .context("读取 agy CLI 输出流失败")?
-    {
+    while let Some(line) = lines.next_line().await.context("读取 agy CLI 输出流失败")? {
         if active_counter.load(Ordering::SeqCst) != request_id {
             let _ = child.kill().await;
             return Ok(());
@@ -375,7 +374,10 @@ where
 
     if !status.success() && !got_success {
         let lower = stderr_text.to_lowercase();
-        if lower.contains("authentication required") || lower.contains("not logged in") || lower.contains("agy login") {
+        if lower.contains("authentication required")
+            || lower.contains("not logged in")
+            || lower.contains("agy login")
+        {
             return Err(anyhow!(
                 "本机 agy CLI 尚未登录，请先在终端运行 `agy login` 完成认证"
             ));
