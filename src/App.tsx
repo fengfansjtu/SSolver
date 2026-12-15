@@ -655,9 +655,18 @@ export default function App() {
               type="button"
               className="btn btn-icon"
               onClick={() => void invoke("hide_window")}
-              title={`隐藏浮窗 (${config.hotkey_toggle} / Esc)`}
+              title={`隐藏到托盘 (${config.hotkey_toggle} / Esc)`}
             >
               隐藏
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-icon btn-danger"
+              onClick={() => void invoke("quit_app")}
+              title="彻底退出 SSolver（结束后台进程与快捷键监听）"
+            >
+              退出
             </button>
           </div>
         </div>

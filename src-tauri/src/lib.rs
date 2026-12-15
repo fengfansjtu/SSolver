@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{Mutex, RwLock};
@@ -1080,14 +1082,98 @@ async fn submit_text_prompt(
 
 #[tauri::command]
 async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    // A new id marks the stopped stream stale; "done" under that id keeps the partial answer.
-    let req_id = begin_request(&state).await;
-    {
+    // Lock shots first so lock order matches `clear_session_locked` / `begin_regenerate_locked`.
+    let req_id = {
         let mut q = state.shots.lock().await;
+        let req_id = begin_request(&state).await;
         flush_stream_buffer_into_shots(&state.stream_buffer, &mut q);
-    }
+        req_id
+    };
     let lang = state.config.read().await.language.clone();
     emit_status(&app, req_id, "done", &lang, None);
+    Ok(())
+}
+
+fn quit_application(app: &AppHandle) {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_clone.state::<AppState>();
+        let _ = begin_request(&state).await;
+        let _ = app_clone.global_shortcut().unregister_all();
+        app_clone.exit(0);
+    });
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle) -> Result<(), String> {
+    quit_application(&app);
+    Ok(())
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let toggle_i = MenuItem::with_id(app, "toggle", "显示 / 隐藏浮窗", true, None::<&str>)?;
+    let solve_i = MenuItem::with_id(app, "solve", "全屏解题", true, None::<&str>)?;
+    let append_i = MenuItem::with_id(app, "append", "追加后续截图", true, None::<&str>)?;
+    let click_through_i =
+        MenuItem::with_id(app, "click_through", "切换鼠标穿透", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_i = MenuItem::with_id(app, "quit", "彻底退出 SSolver", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_i,
+            &solve_i,
+            &append_i,
+            &click_through_i,
+            &sep,
+            &quit_i,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip("SSolver")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "toggle" => trigger_toggle_window(app),
+            "solve" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    trigger_capture_and_solve(app_clone).await;
+                });
+            }
+            "append" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    trigger_append_capture(app_clone).await;
+                });
+            }
+            "click_through" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    toggle_click_through(&app_clone).await;
+                });
+            }
+            "quit" => quit_application(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                trigger_toggle_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
     Ok(())
 }
 
@@ -1218,6 +1304,7 @@ pub fn run() {
             list_agy_models,
             switch_provider,
             hide_window,
+            quit_app,
             set_always_on_top,
             set_click_through,
             preview_window_opacity,
@@ -1234,6 +1321,10 @@ pub fn run() {
                 let _ = win.set_ignore_cursor_events(initial_config.click_through);
                 apply_native_window_opacity(&win, initial_config.clamped_opacity());
                 apply_capture_exclusion(&handle, &win, initial_config.exclude_from_capture);
+            }
+
+            if let Err(e) = setup_tray(app) {
+                eprintln!("[SSolver] 初始化系统托盘失败: {e}");
             }
 
             spawn_http_server(HttpState {
