@@ -20,7 +20,7 @@
         "minHeight": 150,
         "alwaysOnTop": true,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
         "resizable": true,
         "visible": true
       }

@@ -3563,6 +3563,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
  "futures-util",
+ "gtk",
  "http-body-util",
  "image",
  "reqwest 0.12.28",

@@ -99,9 +99,6 @@ pub struct AppState {
     /// Where the user last left the overlay. Some window managers re-place a window when it is
     /// mapped again after hide(), so every show puts it back here explicitly.
     pub last_position: std::sync::Mutex<Option<PhysicalPosition<i32>>>,
-    /// Serializes `refresh_transparency` so two overlapping 1px resize nudges cannot leave the
-    /// window permanently 1px taller.
-    pub repaint_lock: Mutex<()>,
     /// Startup problem with the config file (unreadable / partly invalid), shown in the UI.
     pub config_warning: std::sync::Mutex<Option<String>>,
     /// False while an unreadable config file must not be overwritten by implicit saves.
@@ -170,12 +167,51 @@ enum ShowMode {
 /// the overlay right afterwards still focuses it.
 const PASSIVE_SHOW_NOFOCUS: Duration = Duration::from_millis(400);
 
+/// Applies window opacity via the OS compositor (`gtk::WidgetExt::set_opacity` on Linux,
+/// `SetLayeredWindowAttributes` on Windows) so the WebView itself stays opaque and never suffers
+/// from WebKitGTK transparent-scroll ghosting.
+fn apply_native_window_opacity(win: &WebviewWindow, opacity: f32) {
+    let alpha = opacity.clamp(0.15, 1.0);
+    #[cfg(target_os = "linux")]
+    {
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if let Ok(gtk_win) = win_clone.gtk_window() {
+                use gtk::prelude::WidgetExt;
+                gtk_win.set_opacity(f64::from(alpha));
+            }
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+                WS_EX_LAYERED,
+            };
+            let raw_hwnd = hwnd.0 as HWND;
+            let byte = (alpha * 255.0).round() as u8;
+            unsafe {
+                let ex = GetWindowLongW(raw_hwnd, GWL_EXSTYLE);
+                if (ex & WS_EX_LAYERED as i32) == 0 {
+                    SetWindowLongW(raw_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as i32);
+                }
+                SetLayeredWindowAttributes(raw_hwnd, 0, byte, LWA_ALPHA);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = (win, alpha);
+}
+
 /// Shows the overlay at the position it had when it was hidden (or wherever the user dragged it).
 fn show_overlay(
     app: &AppHandle,
     win: &WebviewWindow,
     always_on_top: bool,
     click_through: bool,
+    opacity: f32,
     mode: ShowMode,
 ) {
     let saved = app
@@ -202,6 +238,7 @@ fn show_overlay(
     let _ = win.set_always_on_top(always_on_top);
     // Re-applied on every show: the X11 input shape is not guaranteed to survive unmap/map.
     let _ = win.set_ignore_cursor_events(click_through);
+    apply_native_window_opacity(win, opacity);
     match mode {
         ShowMode::Activate => {
             if !click_through {
@@ -346,6 +383,7 @@ async fn capture_with_hidden_overlay(
             w,
             cfg.always_on_top,
             cfg.click_through,
+            cfg.clamped_opacity(),
             ShowMode::Passive,
         );
         #[cfg(target_os = "windows")]
@@ -537,13 +575,20 @@ pub fn trigger_toggle_window(app: &AppHandle) {
         if visible {
             hide_overlay(app, &win);
         } else {
-            let (always_on_top, click_through) = app
+            let (always_on_top, click_through, opacity) = app
                 .state::<AppState>()
                 .config
                 .try_read()
-                .map(|c| (c.always_on_top, c.click_through))
-                .unwrap_or((true, false));
-            show_overlay(app, &win, always_on_top, click_through, ShowMode::Activate);
+                .map(|c| (c.always_on_top, c.click_through, c.clamped_opacity()))
+                .unwrap_or((true, false, 0.85));
+            show_overlay(
+                app,
+                &win,
+                always_on_top,
+                click_through,
+                opacity,
+                ShowMode::Activate,
+            );
         }
     }
 }
@@ -640,6 +685,7 @@ async fn save_config_cmd(
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(config.always_on_top);
         let _ = win.set_ignore_cursor_events(config.click_through);
+        apply_native_window_opacity(&win, config.clamped_opacity());
     }
     let _ = app.emit(
         "click-through-changed",
@@ -671,7 +717,16 @@ async fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
+async fn preview_window_opacity(app: AppHandle, opacity: f32) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        apply_native_window_opacity(&win, opacity);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_window_opacity(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     opacity: f32,
 ) -> Result<f32, String> {
@@ -680,6 +735,9 @@ async fn set_window_opacity(
         c.window_opacity = c.clamped_opacity();
     })
     .await?;
+    if let Some(win) = app.get_webview_window("main") {
+        apply_native_window_opacity(&win, cfg.window_opacity);
+    }
     Ok(cfg.window_opacity)
 }
 
@@ -836,36 +894,6 @@ async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// Forces the transparent overlay surface to be repainted from scratch.
-///
-/// WebKitGTK paints a transparent window without clearing the previous frame, so lowering the
-/// background alpha (e.g. dragging the opacity slider down) leaves the old, more opaque pixels on
-/// screen until the next resize. Nudging the height by 1px and back makes GTK reallocate the
-/// surface. Other platforms repaint correctly, so this is a no-op there.
-#[tauri::command]
-async fn refresh_transparency(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let _guard = state.repaint_lock.lock().await;
-        let Some(win) = app.get_webview_window("main") else {
-            return Ok(());
-        };
-        let size = win
-            .inner_size()
-            .map_err(|e| format!("读取窗口尺寸失败: {e}"))?;
-        let nudged = tauri::PhysicalSize::new(size.width, size.height + 1);
-        let _ = win.set_size(tauri::Size::Physical(nudged));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = win.set_size(tauri::Size::Physical(size));
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (&app, &state);
-    Ok(())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let LoadedConfig {
@@ -895,7 +923,6 @@ pub fn run() {
         registered_hotkeys: Arc::new(RwLock::new(Vec::new())),
         hotkey_warnings: Arc::new(RwLock::new(Vec::new())),
         last_position: std::sync::Mutex::new(None),
-        repaint_lock: Mutex::new(()),
         config_warning: std::sync::Mutex::new(config_warning),
         config_persist: AtomicBool::new(config_persist),
     };
@@ -919,9 +946,9 @@ pub fn run() {
             hide_window,
             set_always_on_top,
             set_click_through,
+            preview_window_opacity,
             set_window_opacity,
-            set_window_height,
-            refresh_transparency
+            set_window_height
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -931,6 +958,7 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_always_on_top(initial_config.always_on_top);
                 let _ = win.set_ignore_cursor_events(initial_config.click_through);
+                apply_native_window_opacity(&win, initial_config.clamped_opacity());
             }
 
             spawn_http_server(HttpState {

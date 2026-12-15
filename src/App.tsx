@@ -88,34 +88,25 @@ function handleWindowDragStart(e: React.MouseEvent<HTMLDivElement>) {
   void getCurrentWindow().startDragging();
 }
 
-/** See `refresh_transparency` (Rust): WebKitGTK leaves stale opaque pixels when the background gets
- *  more transparent, so every opacity change asks for a forced repaint, throttled (leading +
- *  trailing) to keep slider dragging smooth. */
-const TRANSPARENCY_REFRESH_MS = 80;
-let lastTransparencyRefresh = 0;
-let transparencyRefreshTimer: number | null = null;
+const OPACITY_PREVIEW_MS = 30;
+let lastOpacityPreview = 0;
+let opacityPreviewTimer: number | null = null;
+let pendingOpacityValue = 0.85;
 
-function scheduleTransparencyRefresh() {
+function applyNativeOpacity(alpha: number) {
+  const clamped = Math.min(1, Math.max(0.15, Number.isFinite(alpha) ? alpha : 0.85));
+  pendingOpacityValue = clamped;
   const run = () => {
-    transparencyRefreshTimer = null;
-    lastTransparencyRefresh = Date.now();
-    void invoke("refresh_transparency");
+    opacityPreviewTimer = null;
+    lastOpacityPreview = Date.now();
+    void invoke("preview_window_opacity", { opacity: pendingOpacityValue });
   };
-  const wait = TRANSPARENCY_REFRESH_MS - (Date.now() - lastTransparencyRefresh);
-  if (wait <= 0 && transparencyRefreshTimer === null) {
+  const wait = OPACITY_PREVIEW_MS - (Date.now() - lastOpacityPreview);
+  if (wait <= 0 && opacityPreviewTimer === null) {
     run();
-  } else if (transparencyRefreshTimer === null) {
-    transparencyRefreshTimer = window.setTimeout(run, Math.max(wait, 0));
+  } else if (opacityPreviewTimer === null) {
+    opacityPreviewTimer = window.setTimeout(run, Math.max(wait, 0));
   }
-}
-
-function applyOpacityCss(alpha: number) {
-  const a = Math.min(1, Math.max(0.15, Number.isFinite(alpha) ? alpha : 0.85));
-  const style = document.documentElement.style;
-  style.setProperty("--bg-alpha", a.toFixed(2));
-  style.setProperty("--elevated-alpha", Math.min(1, a + 0.06).toFixed(2));
-  style.setProperty("--card-alpha", Math.min(1, a + 0.04).toFixed(2));
-  style.setProperty("--code-alpha", Math.min(1, a + 0.08).toFixed(2));
 }
 
 export default function App() {
@@ -292,8 +283,7 @@ export default function App() {
     const activeOpacity = showSettings
       ? draftConfig.window_opacity
       : config.window_opacity;
-    applyOpacityCss(activeOpacity);
-    scheduleTransparencyRefresh();
+    applyNativeOpacity(activeOpacity);
   }, [config.window_opacity, draftConfig.window_opacity, showSettings]);
 
   const scheduleAutoResize = useMemo(() => {
@@ -432,7 +422,7 @@ export default function App() {
   };
 
   const handleOpacityInput = (val: number) => {
-    applyOpacityCss(val);
+    applyNativeOpacity(val);
     setConfig((prev) => ({ ...prev, window_opacity: val }));
     setDraftConfig((prev) => ({ ...prev, window_opacity: val }));
     if (opacityTimerRef.current !== null) {
@@ -451,7 +441,6 @@ export default function App() {
     }
     try {
       const clamped = await invoke<number>("set_window_opacity", { opacity: val });
-      applyOpacityCss(clamped);
       setConfig((prev) => ({ ...prev, window_opacity: clamped }));
       setDraftConfig((prev) => ({ ...prev, window_opacity: clamped }));
     } catch (err) {
@@ -1039,12 +1028,12 @@ export default function App() {
                   value={draftConfig.window_opacity}
                   onInput={(e) => {
                     const v = Number((e.target as HTMLInputElement).value);
-                    applyOpacityCss(v);
+                    applyNativeOpacity(v);
                     setDraftConfig({ ...draftConfig, window_opacity: v });
                   }}
                   onChange={(e) => {
                     const v = Number(e.target.value);
-                    applyOpacityCss(v);
+                    applyNativeOpacity(v);
                     setDraftConfig({ ...draftConfig, window_opacity: v });
                   }}
                 />
@@ -1115,7 +1104,10 @@ export default function App() {
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => setShowSettings(false)}
+                  onClick={() => {
+                    applyNativeOpacity(config.window_opacity);
+                    setShowSettings(false);
+                  }}
                 >
                   取消
                 </button>
