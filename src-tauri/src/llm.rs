@@ -435,6 +435,39 @@ fn check_completion(progress: &StreamProgress, streamed: bool) -> Result<Option<
     Ok(finish_reason_note(finish))
 }
 
+pub(crate) fn validate_models_json(body: &str) -> Option<usize> {
+    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
+    if extract_error(&parsed).is_some() {
+        return None;
+    }
+    let data = parsed.get("data")?.as_array()?;
+    if data.is_empty() {
+        None
+    } else {
+        Some(data.len())
+    }
+}
+
+pub(crate) fn validate_chat_probe_json(body: &str) -> Result<()> {
+    let parsed: Value = serde_json::from_str(body.trim())
+        .map_err(|_| anyhow!("接口返回 HTTP 200，但响应不是有效的 JSON（可能地址指向了网页）"))?;
+    if let Some(err) = extract_error(&parsed) {
+        return Err(anyhow!("接口返回错误: {err}"));
+    }
+    let has_choices = parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let has_id = non_empty_str(parsed.get("id")).is_some();
+    if has_choices || has_id {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "接口返回了 HTTP 200，但响应体缺少 choices/id，不是有效的 OpenAI Chat Completions 接口"
+        ))
+    }
+}
+
 pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     let base_url = cfg.api_base_url.trim();
     if base_url.is_empty() {
@@ -452,20 +485,12 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     if let Ok(resp) = req.send().await {
         let status = resp.status();
         if status.is_success() {
-            let body: Value = resp.json().await.unwrap_or(Value::Null);
-            let count = body
-                .get("data")
-                .and_then(|d| d.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            return Ok(if count > 0 {
-                format!("连接成功（/models 返回 {count} 个可用模型）")
-            } else {
-                "连接成功（HTTP 200）".to_string()
-            });
-        }
-        // Some OpenAI-compatible relays disallow GET /models (404/405); fall back to chat/completions probe
-        if status.as_u16() == 401 || status.as_u16() == 403 {
+            let text = resp.text().await.unwrap_or_default();
+            if let Some(count) = validate_models_json(&text) {
+                return Ok(format!("连接成功（/models 返回 {count} 个可用模型）"));
+            }
+        } else if status.as_u16() == 401 || status.as_u16() == 403 {
+            // Some OpenAI-compatible relays disallow GET /models (404/405) or return HTML; fall back to chat/completions probe
             let text = resp.text().await.unwrap_or_default();
             return Err(anyhow!(
                 "鉴权失败 HTTP {status}: {}",
@@ -489,10 +514,11 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         .await
         .with_context(|| format!("无法连接到 {chat_url}"))?;
     let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
     if status.is_success() {
+        validate_chat_probe_json(&body)?;
         Ok(format!("连接成功，模型 {} 可响应", cfg.model.trim()))
     } else {
-        let body = resp.text().await.unwrap_or_default();
         Err(anyhow!(
             "接口返回 HTTP {status}: {}",
             body.chars().take(260).collect::<String>()
@@ -743,5 +769,20 @@ mod tests {
         let py = build_system_prompt("Python", "只用标准库");
         assert!(py.contains("参考代码 (Python)"));
         assert!(py.contains("只用标准库"));
+    }
+
+    #[test]
+    fn probe_validators_reject_html_and_empty_json() {
+        assert_eq!(validate_models_json("<html><body>OK</body></html>"), None);
+        assert_eq!(validate_models_json("{}"), None);
+        assert_eq!(
+            validate_models_json(r#"{"data":[{"id":"gpt-4o"}]}"#),
+            Some(1)
+        );
+
+        assert!(validate_chat_probe_json("<html>200</html>").is_err());
+        assert!(validate_chat_probe_json("{}").is_err());
+        assert!(validate_chat_probe_json(r#"{"error":{"message":"bad key"}}"#).is_err());
+        assert!(validate_chat_probe_json(r#"{"id":"chatcmpl-1","choices":[{"index":0}]}"#).is_ok());
     }
 }

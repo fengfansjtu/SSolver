@@ -62,7 +62,7 @@ fn encode_captured_image(mut img: DynamicImage, monitor_label: String) -> Result
 fn capture_platform_image(capture_mode: &str) -> Result<(DynamicImage, String)> {
     let session = crate::config::detect_session_type();
     if session == "wayland" {
-        if let Ok(res) = capture_linux_wayland_cli() {
+        if let Ok(res) = capture_linux_wayland_cli(capture_mode) {
             return Ok(res);
         }
         // If XWayland DISPLAY is available, try X11 as last resort before failing
@@ -213,12 +213,60 @@ fn capture_linux_x11(capture_mode: &str) -> Result<(DynamicImage, String)> {
     Ok((DynamicImage::ImageRgb8(rgb), monitor_label))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_focused_wayland_output(json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let arr = val.as_array()?;
+    arr.iter()
+        .find(|item| item.get("focused").and_then(|v| v.as_bool()) == Some(true))
+        .and_then(|item| item.get("name").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(target_os = "linux")]
-fn capture_linux_wayland_cli() -> Result<(DynamicImage, String)> {
+fn detect_wayland_focused_output() -> Option<String> {
+    for (cmd, args) in [
+        ("hyprctl", &["monitors", "-j"][..]),
+        ("swaymsg", &["-t", "get_outputs"][..]),
+    ] {
+        if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(name) = parse_focused_wayland_output(&text) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn capture_linux_wayland_cli(capture_mode: &str) -> Result<(DynamicImage, String)> {
     let tmp_path = unique_temp_png_path("wayland");
-    let candidates: [(&str, Vec<String>); 3] = [
-        ("grim", vec![tmp_path.clone()]),
-        (
+    let mut candidates: Vec<(&str, Vec<String>)> = Vec::new();
+
+    if capture_mode != "all_monitors" {
+        if let Some(output_name) = detect_wayland_focused_output() {
+            candidates.push(("grim", vec!["-o".into(), output_name, tmp_path.clone()]));
+        }
+        candidates.push(("grim", vec![tmp_path.clone()]));
+        candidates.push((
+            "spectacle",
+            vec![
+                "-b".into(),
+                "-n".into(),
+                "-m".into(),
+                "-o".into(),
+                tmp_path.clone(),
+            ],
+        ));
+        candidates.push(("gnome-screenshot", vec!["-f".into(), tmp_path.clone()]));
+    } else {
+        candidates.push(("grim", vec![tmp_path.clone()]));
+        candidates.push((
             "spectacle",
             vec![
                 "-b".into(),
@@ -227,9 +275,9 @@ fn capture_linux_wayland_cli() -> Result<(DynamicImage, String)> {
                 "-o".into(),
                 tmp_path.clone(),
             ],
-        ),
-        ("gnome-screenshot", vec!["-f".into(), tmp_path.clone()]),
-    ];
+        ));
+        candidates.push(("gnome-screenshot", vec!["-f".into(), tmp_path.clone()]));
+    }
 
     run_cli_capture_candidates(&candidates, &tmp_path)
 }
@@ -433,5 +481,22 @@ mod tests {
         assert!(res.data_url.starts_with("data:image/jpeg;base64,"));
         assert!(res.width > 0 && res.height > 0);
         assert!(!res.monitor_label.is_empty());
+    }
+
+    #[test]
+    fn parse_focused_wayland_output_finds_hyprland_and_sway_monitor() {
+        let hypr = r#"[
+            {"name": "eDP-1", "focused": false},
+            {"name": "DP-2", "focused": true}
+        ]"#;
+        assert_eq!(parse_focused_wayland_output(hypr), Some("DP-2".into()));
+
+        let sway = r#"[
+            {"name": "HDMI-A-1", "focused": true, "active": true},
+            {"name": "eDP-1", "focused": false, "active": true}
+        ]"#;
+        assert_eq!(parse_focused_wayland_output(sway), Some("HDMI-A-1".into()));
+
+        assert_eq!(parse_focused_wayland_output("invalid"), None);
     }
 }

@@ -104,7 +104,48 @@ const markedInstance = new Marked({
 });
 markedInstance.use({ renderer });
 
-export function renderMarkdown(markdownText: string): string {
+/** Splits off a trailing unclosed fenced code block while streaming so highlight.js only runs
+ *  on completed blocks, avoiding repeated full-block highlighting every 80ms. */
+function splitTrailingUnclosedFence(text: string): { prefix: string; openLang: string; openBody: string } | null {
+  const lines = text.split("\n");
+  let openIdx = -1;
+  let openLang = "";
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^```([^\n`]*)$/);
+    if (!m) continue;
+    if (openIdx === -1) {
+      openIdx = i;
+      openLang = m[1].trim();
+    } else {
+      openIdx = -1;
+      openLang = "";
+    }
+  }
+  if (openIdx === -1) return null;
+  return {
+    prefix: lines.slice(0, openIdx).join("\n"),
+    openLang,
+    openBody: lines.slice(openIdx + 1).join("\n"),
+  };
+}
+
+export function renderMarkdown(markdownText: string, streaming = false): string {
   if (!markdownText) return "";
+  if (streaming) {
+    const split = splitTrailingUnclosedFence(markdownText);
+    if (split) {
+      const prefixHtml = split.prefix ? (markedInstance.parse(split.prefix) as string) : "";
+      const displayLang = split.openLang || "text";
+      const escapedBody = escapeHtml(split.openBody);
+      return `${prefixHtml}
+        <div class="code-block">
+          <div class="code-header">
+            <span class="code-lang">${escapeHtml(displayLang)}</span>
+          </div>
+          <pre><code class="hljs">${escapedBody}</code></pre>
+        </div>
+      `;
+    }
+  }
   return markedInstance.parse(markdownText) as string;
 }

@@ -247,9 +247,19 @@ fn show_overlay(
         }
         ShowMode::Passive => {
             let win = win.clone();
+            let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(PASSIVE_SHOW_NOFOCUS).await;
                 let _ = win.set_focusable(true);
+                // Changing focusability on Windows makes tao recompute WS_EX_* styles; re-apply
+                // native layered opacity afterwards so WS_EX_LAYERED is never dropped.
+                let opacity = app_clone
+                    .state::<AppState>()
+                    .config
+                    .read()
+                    .await
+                    .clamped_opacity();
+                apply_native_window_opacity(&win, opacity);
             });
         }
     }
@@ -258,10 +268,11 @@ fn show_overlay(
 /// Turns mouse click-through on/off, persists it and tells the UI.
 async fn set_click_through_state(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
-    update_config(&state, |c| c.click_through = enabled).await?;
+    let cfg = update_config(&state, |c| c.click_through = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_ignore_cursor_events(enabled)
             .map_err(|e| format!("设置鼠标穿透失败: {e}"))?;
+        apply_native_window_opacity(&win, cfg.clamped_opacity());
     }
     let _ = app.emit("click-through-changed", ClickThroughPayload { enabled });
     Ok(())
@@ -334,12 +345,53 @@ fn try_begin_capture(state: &AppState) -> Option<CaptureGuard> {
 
 /// Starts a new request: every earlier request becomes stale (its stream loop stops and the UI
 /// ignores its events) and the in-flight generation task is aborted. Returns the new id.
-async fn begin_request(state: &AppState) -> u64 {
-    let id = state.request_counter.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(handle) = state.active_task.lock().await.take() {
+async fn begin_request_parts(
+    request_counter: &AtomicU64,
+    active_task: &Mutex<Option<JoinHandle<()>>>,
+) -> u64 {
+    let id = request_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(handle) = active_task.lock().await.take() {
         handle.abort();
     }
     id
+}
+
+async fn begin_request(state: &AppState) -> u64 {
+    begin_request_parts(&state.request_counter, &state.active_task).await
+}
+
+/// Atomically snapshots `solved` shots and allocates a new request ID while holding `shots`,
+/// preventing `clear_session` from racing in between reading `solved` and bumping `request_counter`.
+async fn begin_regenerate_locked(
+    shots_mutex: &Mutex<ShotQueues>,
+    request_counter: &AtomicU64,
+    active_task: &Mutex<Option<JoinHandle<()>>>,
+) -> Option<(Vec<CapturedImage>, u64)> {
+    let q = shots_mutex.lock().await;
+    if q.solved.is_empty() {
+        return None;
+    }
+    let shots = q.solved.clone();
+    let req_id = begin_request_parts(request_counter, active_task).await;
+    Some((shots, req_id))
+}
+
+async fn clear_session_locked<F>(
+    shots_mutex: &Mutex<ShotQueues>,
+    request_counter: &AtomicU64,
+    active_task: &Mutex<Option<JoinHandle<()>>>,
+    on_cleared: F,
+) -> u64
+where
+    F: FnOnce(&mut ShotQueues),
+{
+    let mut q = shots_mutex.lock().await;
+    let req_id = begin_request_parts(request_counter, active_task).await;
+    q.clear_epoch += 1;
+    q.pending.clear();
+    q.solved.clear();
+    on_cleared(&mut q);
+    req_id
 }
 
 fn is_current_request(state: &AppState, id: u64) -> bool {
@@ -511,20 +563,17 @@ pub async fn trigger_capture_and_solve(app: AppHandle) {
 /// Sends the appended screenshots as a new question, without taking another capture.
 pub async fn solve_pending_shots(app: AppHandle) {
     let state = app.state::<AppState>();
-    if state.shots.lock().await.pending.is_empty() {
-        return;
-    }
     let cfg = state.config.read().await.clone();
-    let req_id = begin_request(&state).await;
-    let shots = {
+    let (shots, req_id) = {
         let mut q = state.shots.lock().await;
-        if q.pending.is_empty() || !is_current_request(&state, req_id) {
+        if q.pending.is_empty() {
             return;
         }
+        let req_id = begin_request(&state).await;
         let shots = std::mem::take(&mut q.pending);
         q.solved = shots.clone();
         q.publish(&app, None);
-        shots
+        (shots, req_id)
     };
     run_solve_pipeline(app, shots, cfg, req_id).await;
 }
@@ -557,14 +606,13 @@ pub async fn trigger_append_capture(app: AppHandle) {
 
 pub async fn perform_clear_session(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let req_id = begin_request(&state).await;
-    {
-        let mut q = state.shots.lock().await;
-        q.clear_epoch += 1;
-        q.pending.clear();
-        q.solved.clear();
-        q.publish(app, None);
-    }
+    let req_id = clear_session_locked(
+        &state.shots,
+        &state.request_counter,
+        &state.active_task,
+        |q| q.publish(app, None),
+    )
+    .await;
     let lang = state.config.read().await.language.clone();
     emit_status(app, req_id, "idle", &lang, None);
 }
@@ -703,10 +751,11 @@ async fn set_always_on_top(
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<(), String> {
-    update_config(&state, |c| c.always_on_top = enabled).await?;
+    let cfg = update_config(&state, |c| c.always_on_top = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_always_on_top(enabled)
             .map_err(|e| format!("设置置顶失败: {e}"))?;
+        apply_native_window_opacity(&win, cfg.clamped_opacity());
     }
     Ok(())
 }
@@ -796,12 +845,12 @@ async fn regenerate_with_language(
 ) -> Result<(), String> {
     let cfg = update_config(&state, |c| c.language = language).await?;
 
-    let shots = state.shots.lock().await.solved.clone();
-    if shots.is_empty() {
+    let Some((shots, req_id)) =
+        begin_regenerate_locked(&state.shots, &state.request_counter, &state.active_task).await
+    else {
         return Ok(());
-    }
+    };
 
-    let req_id = begin_request(&state).await;
     tauri::async_runtime::spawn(async move {
         run_solve_pipeline(app, shots, cfg, req_id).await;
     });
@@ -977,4 +1026,61 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running ScreenSolver application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_shot(label: &str) -> CapturedImage {
+        CapturedImage {
+            data_url: "data:image/jpeg;base64,SGVsbG8=".to_string(),
+            width: 100,
+            height: 100,
+            monitor_label: label.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_prevents_concurrent_regenerate_from_reviving_stale_shots() {
+        let shots = Arc::new(Mutex::new(ShotQueues {
+            pending: vec![],
+            solved: vec![dummy_shot("s1")],
+            version: 1,
+            clear_epoch: 0,
+        }));
+        let counter = Arc::new(AtomicU64::new(0));
+        let active: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+
+        let shots_c = shots.clone();
+        let counter_c = counter.clone();
+        let active_c = active.clone();
+
+        let shots_r = shots.clone();
+        let counter_r = counter.clone();
+        let active_r = active.clone();
+
+        // Hold shots lock in clear, spawn regenerate concurrently, then release.
+        let guard = shots.lock().await;
+        let regen_fut =
+            tokio::spawn(
+                async move { begin_regenerate_locked(&shots_r, &counter_r, &active_r).await },
+            );
+        tokio::task::yield_now().await;
+        drop(guard);
+
+        let clear_id = clear_session_locked(&shots_c, &counter_c, &active_c, |_| {}).await;
+        let regen_res = regen_fut.await.unwrap();
+
+        // Either clear finished first (regen sees None), or regen finished first and clear
+        // allocated a strictly newer request ID that supersedes regen's ID.
+        match regen_res {
+            None => assert!(shots.lock().await.solved.is_empty()),
+            Some((_s, regen_id)) => {
+                assert!(clear_id > regen_id);
+                assert_eq!(counter.load(Ordering::SeqCst), clear_id);
+                assert!(shots.lock().await.solved.is_empty());
+            }
+        }
+    }
 }

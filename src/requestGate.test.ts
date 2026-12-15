@@ -99,3 +99,26 @@ test("duplicate deliveries of the same seq are ignored", () => {
   v.chunk(7, 2, "b");
   assert.equal(v.answer, "ab");
 });
+
+test("same request cannot regress from terminal done/error back to streaming or capturing", () => {
+  const gate = new RequestGate();
+  let state = "idle";
+  const apply = (id: number, next: string) => {
+    if (gate.onStatus(id, next) !== "stale") state = next;
+  };
+
+  apply(10, "capturing");
+  apply(10, "streaming");
+  apply(10, "done");
+  apply(10, "streaming");
+  apply(10, "capturing");
+  assert.equal(state, "done");
+  assert.equal(gate.chunk(10, 99), "stale");
+
+  // Newer request ID cleanly resets terminal lock.
+  apply(11, "capturing");
+  assert.equal(state, "capturing");
+  apply(11, "error");
+  apply(11, "streaming");
+  assert.equal(state, "error");
+});

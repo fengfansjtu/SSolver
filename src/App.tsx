@@ -136,6 +136,7 @@ export default function App() {
   const shotStripRef = useRef<HTMLDivElement | null>(null);
   const contentInnerRef = useRef<HTMLDivElement | null>(null);
   const lastSentHeightRef = useRef<number>(0);
+  const lastSavedOpacityRef = useRef<number>(0.85);
   const resizeTimerRef = useRef<number | null>(null);
   const opacityTimerRef = useRef<number | null>(null);
   const stickToBottomRef = useRef(true);
@@ -150,6 +151,7 @@ export default function App() {
           invoke<AppConfig>("get_config"),
           invoke<SessionInfo>("get_session_info"),
         ]);
+        lastSavedOpacityRef.current = Math.round(cfg.window_opacity * 100) / 100;
         setConfig(cfg);
         setDraftConfig(cfg);
         setSessionInfo(info);
@@ -298,7 +300,12 @@ export default function App() {
           const bannerH = bannerAreaRef.current?.offsetHeight ?? 0;
           const shotStripH = shotStripRef.current?.offsetHeight ?? 0;
           const contentH = contentInnerRef.current?.scrollHeight ?? 160;
-          const desired = Math.ceil(headerH + bannerH + shotStripH + contentH + 28);
+          const availH = window.screen?.availHeight || 900;
+          const maxAutoH = Math.max(240, Math.min(820, Math.floor(availH * 0.8)));
+          const desired = Math.min(
+            maxAutoH,
+            Math.max(150, Math.ceil(headerH + bannerH + shotStripH + contentH + 28)),
+          );
           if (Math.abs(desired - lastSentHeightRef.current) >= 6) {
             lastSentHeightRef.current = desired;
             void invoke("set_window_height", { height: desired });
@@ -352,6 +359,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (showSettings) {
+          applyNativeOpacity(config.window_opacity);
           setShowSettings(false);
         } else {
           void invoke("hide_window");
@@ -360,9 +368,12 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [showSettings]);
+  }, [showSettings, config.window_opacity]);
 
-  const renderedHtml = useMemo(() => renderMarkdown(answerText), [answerText]);
+  const renderedHtml = useMemo(
+    () => renderMarkdown(answerText, solveState === "streaming"),
+    [answerText, solveState],
+  );
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -422,16 +433,17 @@ export default function App() {
   };
 
   const handleOpacityInput = (val: number) => {
-    applyNativeOpacity(val);
-    setConfig((prev) => ({ ...prev, window_opacity: val }));
-    setDraftConfig((prev) => ({ ...prev, window_opacity: val }));
+    const rounded = Math.round(Math.min(1, Math.max(0.15, val)) * 100) / 100;
+    applyNativeOpacity(rounded);
+    setConfig((prev) => ({ ...prev, window_opacity: rounded }));
+    setDraftConfig((prev) => ({ ...prev, window_opacity: rounded }));
     if (opacityTimerRef.current !== null) {
       window.clearTimeout(opacityTimerRef.current);
     }
     opacityTimerRef.current = window.setTimeout(() => {
       opacityTimerRef.current = null;
-      void handleOpacityCommit(val);
-    }, 250);
+      void handleOpacityCommit(rounded);
+    }, 300);
   };
 
   const handleOpacityCommit = async (val: number) => {
@@ -439,8 +451,13 @@ export default function App() {
       window.clearTimeout(opacityTimerRef.current);
       opacityTimerRef.current = null;
     }
+    const rounded = Math.round(Math.min(1, Math.max(0.15, val)) * 100) / 100;
+    if (Math.abs(rounded - lastSavedOpacityRef.current) < 0.005) {
+      return;
+    }
     try {
-      const clamped = await invoke<number>("set_window_opacity", { opacity: val });
+      const clamped = await invoke<number>("set_window_opacity", { opacity: rounded });
+      lastSavedOpacityRef.current = Math.round(clamped * 100) / 100;
       setConfig((prev) => ({ ...prev, window_opacity: clamped }));
       setDraftConfig((prev) => ({ ...prev, window_opacity: clamped }));
     } catch (err) {
@@ -454,6 +471,7 @@ export default function App() {
       const updatedInfo = await invoke<SessionInfo>("save_config_cmd", {
         config: draftConfig,
       });
+      lastSavedOpacityRef.current = Math.round(draftConfig.window_opacity * 100) / 100;
       setConfig(draftConfig);
       setSessionInfo(updatedInfo);
       setShowSettings(false);
@@ -553,52 +571,95 @@ export default function App() {
     // drags the window; controls and answer text keep their normal behaviour.
     <div className="app-shell" onMouseDown={handleWindowDragStart}>
       <header className="titlebar" ref={headerRef}>
-        <div className="titlebar-left">
-          <span className={`status-dot ${solveState}`} />
-          <span className="brand">
-            ScreenSolver
-          </span>
-          {solveState !== "idle" && (
-            <span className="status-text">
-              {STATUS_LABELS[solveState]}
-            </span>
-          )}
+        <div className="titlebar-row-top">
+          <div className="titlebar-left">
+            <span className={`status-dot ${solveState}`} />
+            <span className="brand">ScreenSolver</span>
+            <span className="status-text">{STATUS_LABELS[solveState]}</span>
+          </div>
+
+          <div className="titlebar-actions">
+            <button
+              type="button"
+              className="btn btn-icon"
+              onClick={() => {
+                setDraftConfig(config);
+                setTestResult(null);
+                setShowSettings((v) => {
+                  if (v) applyNativeOpacity(config.window_opacity);
+                  return !v;
+                });
+              }}
+              title="设置"
+            >
+              设置
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-icon"
+              onClick={() => void invoke("hide_window")}
+              title={`隐藏浮窗 (${config.hotkey_toggle} / Esc)`}
+            >
+              隐藏
+            </button>
+          </div>
         </div>
 
-        <div className="titlebar-actions">
-          <select
-            className="lang-select"
-            title="参考代码默认语言"
-            value={config.language}
-            onChange={(e) => void handleLanguageChange(e.target.value)}
-            disabled={isBusy}
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang} value={lang}>
-                {lang}
-              </option>
-            ))}
-          </select>
+        <div className="titlebar-row-controls">
+          <div className="titlebar-controls-left">
+            <select
+              className="lang-select"
+              title="参考代码默认语言"
+              value={config.language}
+              onChange={(e) => void handleLanguageChange(e.target.value)}
+              disabled={isBusy}
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang} value={lang}>
+                  {lang}
+                </option>
+              ))}
+            </select>
 
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void invoke("capture_and_solve")}
-            disabled={solveState === "capturing"}
-            title={`全屏截图并解题 (${config.hotkey_solve})`}
-          >
-            全屏解题
-          </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void invoke("capture_and_solve")}
+              disabled={solveState === "capturing"}
+              title={`全屏截图并解题 (${config.hotkey_solve})`}
+            >
+              全屏解题
+            </button>
 
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void invoke("append_capture")}
-            disabled={isBusy}
-            title={`追加当前屏截图，用于长题滚屏拼接 (${config.hotkey_append})`}
-          >
-            +追加
-          </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void invoke("append_capture")}
+              disabled={isBusy}
+              title={`追加当前屏截图，用于长题滚屏拼接 (${config.hotkey_append})`}
+            >
+              +追加
+            </button>
+
+            <button
+              type="button"
+              className={`btn btn-icon ${config.always_on_top ? "btn-pinned" : ""}`}
+              onClick={() => void handleToggleAlwaysOnTop()}
+              title={config.always_on_top ? "已开启始终置顶（点击取消）" : "未置顶（点击开启始终悬浮在最上方）"}
+            >
+              置顶
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-icon"
+              onClick={() => void handleEnableClickThrough()}
+              title={`开启鼠标穿透：浮窗只做透明显示，点击和滚轮直接作用于下方窗口。开启后${clickThroughExitHint}`}
+            >
+              穿透
+            </button>
+          </div>
 
           <div className="opacity-control" title={`浮窗透明度 ${Math.round(activeOpacity * 100)}%`}>
             <input
@@ -608,60 +669,13 @@ export default function App() {
               max={1}
               step={0.01}
               value={activeOpacity}
-              onInput={(e) => handleOpacityInput(Number((e.target as HTMLInputElement).value))}
               onChange={(e) => handleOpacityInput(Number(e.target.value))}
               onPointerUp={(e) =>
-                void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
-              }
-              onMouseUp={(e) =>
-                void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
-              }
-              onTouchEnd={(e) =>
                 void handleOpacityCommit(Number((e.target as HTMLInputElement).value))
               }
             />
             <span className="opacity-label">{Math.round(activeOpacity * 100)}%</span>
           </div>
-
-          <button
-            type="button"
-            className={`btn btn-icon ${config.always_on_top ? "btn-pinned" : ""}`}
-            onClick={() => void handleToggleAlwaysOnTop()}
-            title={config.always_on_top ? "已开启始终置顶（点击取消）" : "未置顶（点击开启始终悬浮在最上方）"}
-          >
-            置顶
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={() => void handleEnableClickThrough()}
-            title={`开启鼠标穿透：浮窗只做透明显示，点击和滚轮直接作用于下方窗口。开启后${clickThroughExitHint}`}
-          >
-            穿透
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={() => {
-              setDraftConfig(config);
-              setTestResult(null);
-              setShowSettings((v) => !v);
-            }}
-            title="设置"
-          >
-            设置
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={() => void invoke("hide_window")}
-            title={`隐藏浮窗 (${config.hotkey_toggle} / Esc)`}
-          >
-            隐藏
-          </button>
         </div>
       </header>
 
@@ -1026,11 +1040,6 @@ export default function App() {
                   max={1}
                   step={0.01}
                   value={draftConfig.window_opacity}
-                  onInput={(e) => {
-                    const v = Number((e.target as HTMLInputElement).value);
-                    applyNativeOpacity(v);
-                    setDraftConfig({ ...draftConfig, window_opacity: v });
-                  }}
                   onChange={(e) => {
                     const v = Number(e.target.value);
                     applyNativeOpacity(v);

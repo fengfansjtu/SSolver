@@ -35,7 +35,20 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Resolves the `agy` executable path from user config, `PATH`, or `~/.local/bin`.
+fn absolutize_file(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    })
+}
+
+/// Resolves the `agy` executable path from user config, `PATH`, or `~/.local/bin`, always
+/// returning an absolute path when possible so `current_dir` overrides in child spawns still work.
 pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
     let raw = configured.trim();
     let candidate = if raw.is_empty() { "agy" } else { raw };
@@ -43,14 +56,14 @@ pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
     let direct = Path::new(candidate);
     if candidate.contains('/') || candidate.contains('\\') {
         if direct.is_file() {
-            return Some(direct.to_path_buf());
+            return Some(absolutize_file(direct));
         }
         #[cfg(target_os = "windows")]
         if direct.extension().is_none() {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = direct.with_extension(ext);
                 if with_ext.is_file() {
-                    return Some(with_ext);
+                    return Some(absolutize_file(&with_ext));
                 }
             }
         }
@@ -61,14 +74,14 @@ pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
         for dir in std::env::split_paths(&paths) {
             let p = dir.join(candidate);
             if p.is_file() {
-                return Some(p);
+                return Some(absolutize_file(&p));
             }
             #[cfg(target_os = "windows")]
             if Path::new(candidate).extension().is_none() {
                 for ext in ["exe", "cmd", "bat"] {
                     let pe = dir.join(format!("{candidate}.{ext}"));
                     if pe.is_file() {
-                        return Some(pe);
+                        return Some(absolutize_file(&pe));
                     }
                 }
             }
@@ -79,7 +92,7 @@ pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         let fallback = home.join(".local").join("bin").join(candidate);
         if fallback.is_file() {
-            return Some(fallback);
+            return Some(absolutize_file(&fallback));
         }
     }
 
@@ -98,10 +111,14 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<AgyModelInfo> {
         let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let is_valid_id = id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
-        if !is_valid_id {
+        let has_model_chars = id.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '/')
+        });
+        let looks_like_id = !id.starts_with('-')
+            && id
+                .chars()
+                .any(|c| matches!(c, '-' | '_' | '.' | '/') || c.is_ascii_digit());
+        if !has_model_chars || !looks_like_id {
             continue;
         }
         let label = parts
@@ -210,11 +227,18 @@ pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>>
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let models = parse_agy_models_output(&stdout);
 
-    if !output.status.success() && models.is_empty() {
-        let msg = stderr.trim();
-        if msg.to_lowercase().contains("authentication") || msg.to_lowercase().contains("login") {
+    if !output.status.success() {
+        let combined = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        let lower = combined.to_lowercase();
+        if lower.contains("authentication")
+            || lower.contains("login")
+            || lower.contains("not logged in")
+        {
             return Err(anyhow!(
                 "本机 agy CLI 尚未登录，请先在终端运行 `agy login` 完成认证"
             ));
@@ -222,7 +246,14 @@ pub async fn list_agy_models(configured_path: &str) -> Result<Vec<AgyModelInfo>>
         return Err(anyhow!(
             "agy models 执行失败 (exit {:?}): {}",
             output.status.code(),
-            msg.chars().take(240).collect::<String>()
+            combined.chars().take(240).collect::<String>()
+        ));
+    }
+
+    let models = parse_agy_models_output(&stdout);
+    if models.is_empty() {
+        return Err(anyhow!(
+            "agy models 未返回任何可用模型，请确认已完成 `agy login` 认证"
         ));
     }
 
@@ -233,6 +264,13 @@ pub async fn test_agy_connection(cfg: &AppConfig) -> Result<String> {
     let bin = resolve_agy_binary(&cfg.agy_cli_path)
         .ok_or_else(|| anyhow!("未找到本机 agy CLI（当前路径配置：{}）", cfg.agy_cli_path))?;
     let models = list_agy_models(&cfg.agy_cli_path).await?;
+    let selected = cfg.agy_model.trim();
+    if !selected.is_empty() && !models.iter().any(|m| m.id == selected) {
+        return Err(anyhow!(
+            "本机 agy CLI 可用 ({})，但未找到所选模型「{selected}」，请点击「刷新列表」重新选择",
+            bin.display()
+        ));
+    }
     Ok(format!(
         "本机 agy CLI 可用 ({})，已获取 {} 个模型",
         bin.display(),
@@ -240,11 +278,42 @@ pub async fn test_agy_connection(cfg: &AppConfig) -> Result<String> {
     ))
 }
 
+const AGY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const AGY_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+const AGY_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn stream_solve_agy<F>(
     cfg: &AppConfig,
     screenshots: &[CapturedImage],
     request_id: u64,
     active_counter: &Arc<AtomicU64>,
+    on_delta: F,
+) -> Result<()>
+where
+    F: FnMut(DeltaKind, String),
+{
+    stream_solve_agy_with_timeouts(
+        cfg,
+        screenshots,
+        request_id,
+        active_counter,
+        AGY_IDLE_TIMEOUT,
+        AGY_TOTAL_TIMEOUT,
+        AGY_EXIT_TIMEOUT,
+        on_delta,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_solve_agy_with_timeouts<F>(
+    cfg: &AppConfig,
+    screenshots: &[CapturedImage],
+    request_id: u64,
+    active_counter: &Arc<AtomicU64>,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    exit_timeout: Duration,
     mut on_delta: F,
 ) -> Result<()>
 where
@@ -338,10 +407,46 @@ where
     let mut lines = BufReader::new(stdout).lines();
     let mut received_any = false;
     let mut got_success = false;
+    let deadline = tokio::time::Instant::now() + total_timeout;
 
-    while let Some(line) = lines.next_line().await.context("读取 agy CLI 输出流失败")? {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(anyhow!(
+                "agy CLI 执行超时（总耗时超过 {}s），可点「重生成」重试",
+                total_timeout.as_secs()
+            ));
+        }
+
+        let wait_limit = idle_timeout.min(remaining);
+        let hit_total = remaining <= idle_timeout;
+        let next = match tokio::time::timeout(wait_limit, lines.next_line()).await {
+            Ok(res) => res.context("读取 agy CLI 输出流失败")?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                if hit_total {
+                    return Err(anyhow!(
+                        "agy CLI 执行超时（总耗时超过 {}s），可点「重生成」重试",
+                        total_timeout.as_secs()
+                    ));
+                }
+                return Err(anyhow!(
+                    "agy CLI 长时间无响应（超过 {}s 无输出），已终止进程",
+                    idle_timeout.as_secs()
+                ));
+            }
+        };
+
+        let Some(line) = next else {
+            break;
+        };
+
         if active_counter.load(Ordering::SeqCst) != request_id {
             let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Ok(());
         }
 
@@ -363,14 +468,29 @@ where
             }
             Some(AgyStreamEvent::Error(err)) => {
                 let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 return Err(anyhow!("agy CLI 执行失败：{err}"));
             }
             None => {}
         }
     }
 
-    let status = child.wait().await.context("等待 agy CLI 退出失败")?;
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let status = match tokio::time::timeout(exit_timeout, child.wait()).await {
+        Ok(res) => res.context("等待 agy CLI 退出失败")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(anyhow!(
+                "agy CLI 输出结束后未在 {}s 内退出，已强制终止",
+                exit_timeout.as_secs()
+            ));
+        }
+    };
+    let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
 
     if !status.success() && !got_success {
         let lower = stderr_text.to_lowercase();
@@ -392,6 +512,24 @@ where
                 format!(": {preview}")
             }
         ));
+    }
+
+    if !status.success() && got_success {
+        eprintln!(
+            "[ScreenSolver] agy CLI exited with {:?} after reporting SUCCESS: {}",
+            status.code(),
+            stderr_text.trim()
+        );
+    }
+
+    if !got_success {
+        return Err(anyhow!(
+            "agy 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
+        ));
+    }
+
+    if !received_any {
+        return Err(anyhow!("agy 未返回有效答案，请检查所选模型及截图读取情况"));
     }
 
     Ok(())
@@ -446,5 +584,209 @@ mod tests {
         let url = "data:image/jpeg;base64,SGVsbG8=";
         let bytes = decode_data_url(url).expect("decode base64");
         assert_eq!(bytes, b"Hello");
+    }
+
+    #[test]
+    fn parse_agy_models_output_rejects_prose_error_messages() {
+        let prose = "Please login first\nError: authentication required\n\n";
+        assert!(parse_agy_models_output(prose).is_empty());
+    }
+
+    #[cfg(unix)]
+    mod mock_cli_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ScriptDir(PathBuf);
+        impl Drop for ScriptDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_mock_script(name: &str, body: &str) -> (ScriptDir, PathBuf) {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "screensolver_mock_agy_{}_{}_{}",
+                name,
+                std::process::id(),
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("mock_agy.sh");
+            std::fs::write(&script, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            (ScriptDir(dir), script)
+        }
+
+        fn sample_shots() -> Vec<CapturedImage> {
+            vec![CapturedImage {
+                data_url: "data:image/jpeg;base64,SGVsbG8=".to_string(),
+                width: 100,
+                height: 100,
+                monitor_label: "Test".to_string(),
+            }]
+        }
+
+        #[tokio::test]
+        async fn stream_solve_agy_succeeds_with_valid_output() {
+            let (_dir, script) = make_mock_script(
+                "ok",
+                r#"echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"int main() {}"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"int main() {}"}}'"#,
+            );
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let mut out = String::new();
+            stream_solve_agy_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                1,
+                &counter,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                |_, d| out.push_str(&d),
+            )
+            .await
+            .expect("valid agy run should succeed");
+            assert_eq!(out, "int main() {}");
+        }
+
+        #[tokio::test]
+        async fn stream_solve_agy_errors_on_empty_output() {
+            let (_dir, script) = make_mock_script("empty", "exit 0");
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let err = stream_solve_agy_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                1,
+                &counter,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("中断"));
+        }
+
+        #[tokio::test]
+        async fn stream_solve_agy_errors_on_truncated_delta_without_result() {
+            let (_dir, script) = make_mock_script(
+                "truncated",
+                r#"echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"int main() {"}}'
+exit 0"#,
+            );
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let mut out = String::new();
+            let err = stream_solve_agy_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                1,
+                &counter,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                |_, d| out.push_str(&d),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(out, "int main() {");
+            assert!(err.to_string().contains("中断"));
+        }
+
+        #[tokio::test]
+        async fn stream_solve_agy_errors_on_success_with_empty_answer() {
+            let (_dir, script) = make_mock_script(
+                "empty_success",
+                r#"echo '{"event":"result","result":{"status":"SUCCESS","response":""}}'"#,
+            );
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let err = stream_solve_agy_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                1,
+                &counter,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("未返回有效答案"));
+        }
+
+        #[tokio::test]
+        async fn stream_solve_agy_times_out_when_cli_hangs() {
+            let (_dir, script) = make_mock_script("hang", "sleep 5");
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let err = stream_solve_agy_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                1,
+                &counter,
+                Duration::from_millis(200),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("无响应"));
+        }
+
+        #[tokio::test]
+        async fn list_agy_models_rejects_non_zero_exit_and_empty_list() {
+            let (_dir1, bad_script) =
+                make_mock_script("bad_models", "echo 'Please login first'\nexit 1");
+            assert!(list_agy_models(&bad_script.to_string_lossy())
+                .await
+                .is_err());
+
+            let (_dir2, empty_script) = make_mock_script("empty_models", "exit 0");
+            assert!(list_agy_models(&empty_script.to_string_lossy())
+                .await
+                .is_err());
+        }
+
+        #[test]
+        fn resolve_agy_binary_returns_absolute_path_for_relative_script() {
+            let (_dir, script) = make_mock_script("rel", "exit 0");
+            let parent = script.parent().unwrap();
+            let file_name = script.file_name().unwrap().to_string_lossy();
+            let prev_cwd = std::env::current_dir().unwrap();
+            std::env::set_current_dir(parent).unwrap();
+            let resolved = resolve_agy_binary(&format!("./{file_name}"));
+            std::env::set_current_dir(prev_cwd).unwrap();
+            let abs = resolved.expect("relative binary should resolve");
+            assert!(abs.is_absolute());
+        }
     }
 }

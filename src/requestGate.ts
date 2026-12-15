@@ -8,6 +8,7 @@
 export class RequestGate {
   private current = 0;
   private lastSeq = 0;
+  private terminal = false;
 
   /** "stale": drop it. "new": first event of a newer request. "same": the current request. */
   status(requestId: number): "stale" | "new" | "same" {
@@ -15,6 +16,7 @@ export class RequestGate {
     if (requestId > this.current) {
       this.current = requestId;
       this.lastSeq = 0;
+      this.terminal = false;
       return "new";
     }
     return "same";
@@ -27,20 +29,25 @@ export class RequestGate {
   chunk(requestId: number, seq: number): "stale" | "duplicate" | "new" | "ok" {
     const kind = this.status(requestId);
     if (kind === "stale") return "stale";
+    if (kind === "same" && this.terminal) return "stale";
     if (seq <= this.lastSeq) return "duplicate";
     this.lastSeq = seq;
     return kind === "new" ? "new" : "ok";
   }
 
   /**
-   * Handles a status event. "stale": drop it. "reset": a newer request starts a fresh question
-   * (capturing / streaming / idle), so clear the answer. "keep": apply the state but keep the
-   * answer. Status events of the current request are idempotent and never clear it: chunks may
-   * arrive before their "streaming" status, and "done" after stop must keep the partial answer.
+   * Handles a status event. "stale": drop it (including late non-terminal events after the same
+   * request has already reached "done" or "error"). "reset": a newer request starts a fresh
+   * question (capturing / streaming / idle), so clear the answer. "keep": apply the state but
+   * keep the answer.
    */
   onStatus(requestId: number, state: string): "stale" | "reset" | "keep" {
     const verdict = this.status(requestId);
     if (verdict === "stale") return "stale";
+    if (verdict === "same" && this.terminal) return "stale";
+    if (state === "done" || state === "error") {
+      this.terminal = true;
+    }
     const startsFresh = state === "capturing" || state === "streaming" || state === "idle";
     return verdict === "new" && startsFresh ? "reset" : "keep";
   }

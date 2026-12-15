@@ -43,13 +43,12 @@ body,
   background: var(--bg);
 }
 
-/* Title bar */
+/* Title bar: two-row compact layout so narrow widths (440-520px) never clip or overlap */
 .titlebar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   user-select: none;
@@ -59,6 +58,33 @@ body,
 
 .titlebar:active {
   cursor: grabbing;
+}
+
+.titlebar-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.titlebar-row-controls {
+  cursor: default;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+
+.titlebar-controls-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
 }
 
 /* Blank areas outside the answer text move the window (see handleWindowDragStart). */
