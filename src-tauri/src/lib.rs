@@ -388,6 +388,7 @@ fn show_overlay(
         let _ = win.set_position(pos);
     }
     let _ = win.set_always_on_top(always_on_top);
+    let _ = win.set_skip_taskbar(true);
     // Re-applied on every show on X11 (input shape may not survive unmap/map). On Windows,
     // tao's set_ignore_cursor_events(false) strips WS_EX_LAYERED and resets LWA_ALPHA, so
     // only re-apply when click_through is enabled.
@@ -1318,6 +1319,7 @@ pub fn run() {
 
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_always_on_top(initial_config.always_on_top);
+                let _ = win.set_skip_taskbar(true);
                 let _ = win.set_ignore_cursor_events(initial_config.click_through);
                 apply_native_window_opacity(&win, initial_config.clamped_opacity());
                 apply_capture_exclusion(&handle, &win, initial_config.exclude_from_capture);
