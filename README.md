@@ -1,4 +1,8 @@
-# SSolver
+<p align="center">
+  <img src="src-tauri/icons/icon.png" alt="SSolver 图标" width="128" height="128">
+</p>
+
+<h1 align="center">SSolver</h1>
 
 基于 **Tauri v2 + Rust + React** 构建的跨平台（**Windows + Linux X11 / Wayland**）置顶浮窗识题助手。
 
