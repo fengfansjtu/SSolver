@@ -65,8 +65,34 @@ test("capturing then streaming of one request keeps chunks that follow", () => {
   v.status(1, "streaming");
   v.chunk(1, 1, "previous");
   v.status(2, "capturing");
-  assert.equal(v.answer, "");
+  assert.equal(v.answer, "previous");
   v.status(2, "streaming");
+  assert.equal(v.answer, "");
+  v.chunk(2, 1, "a");
+  v.status(2, "streaming");
+  v.chunk(2, 2, "b");
+  assert.equal(v.answer, "ab");
+});
+
+test("a failed screenshot leaves the previous answer in place", () => {
+  const v = makeView();
+  v.status(1, "streaming");
+  v.chunk(1, 1, "previous");
+  v.status(1, "done");
+  v.status(2, "capturing");
+  v.status(2, "error");
+  assert.equal(v.answer, "previous");
+  v.status(3, "capturing");
+  v.status(3, "streaming");
+  v.chunk(3, 1, "next");
+  assert.equal(v.answer, "next");
+});
+
+test("a chunk that overtakes the streaming status replaces the previous answer", () => {
+  const v = makeView();
+  v.status(1, "streaming");
+  v.chunk(1, 1, "previous");
+  v.status(2, "capturing");
   v.chunk(2, 1, "a");
   v.status(2, "streaming");
   v.chunk(2, 2, "b");

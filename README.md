@@ -117,6 +117,8 @@ git push origin v0.1.0
 
 如果未在界面中填写 API Key，程序会自动回退读取环境变量 `OPENAI_API_KEY`。
 
+API 后端的「代理地址」留空时，沿用 `HTTP_PROXY` / `HTTPS_PROXY` 等环境变量，Windows 下还会读取系统代理；`localhost` / `127.0.0.1` 等本地地址始终直连。
+
 常见配置示例：
 - **本机 `agy` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 agy CLI」，确保终端已登录 `agy login`，即可直接使用 `gemini-4-hydrogen-medium` / `gemini-4-carbon-medium` / `gemini-4-neon-high` 等模型；如本机未开启全局系统代理，可在设置中直接填入 Clash 代理地址（如 `http://127.0.0.1:7897` 或 `http://127.0.0.1:7890`）。
 - **本机 `claude` / `codex` CLI（免 API Key）**：在「设置 → 模型后端」选择「本机 Claude Code CLI」或「本机 Codex CLI」，确保终端已完成对应 CLI 登录认证（`claude` / `codex login`）；可选填写模型名（如 `sonnet`、`opus`、`gpt-6.2-sol`、`gpt-6.3-astra`、`gpt-6.1-terra`）与代理地址。

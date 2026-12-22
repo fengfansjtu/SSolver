@@ -23,6 +23,7 @@ const DEFAULT_CONFIG: AppConfig = {
   api_base_url: "https://api.openai.com/v1",
   api_key: "",
   model: "gpt-4o",
+  api_proxy: "",
   language: "C++",
   capture_mode: "active_monitor",
   hotkey_solve: "Alt+Shift+S",
@@ -194,6 +195,59 @@ function applyNativeOpacity(alpha: number) {
   }
 }
 
+/** Proxy address input with one-click presets for the usual Clash ports. */
+function ProxyField({
+  value,
+  emptyMeans,
+  onChange,
+}: {
+  value: string;
+  emptyMeans: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="form-group">
+      <label>代理地址（可选，如 Clash 代理接口）</label>
+      <div className="input-with-btn">
+        <input
+          type="text"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={`http://127.0.0.1:7897（留空则${emptyMeans}）`}
+        />
+        <button
+          type="button"
+          className="btn"
+          onClick={() => onChange("http://127.0.0.1:7897")}
+          title="填入 Clash Verge / 默认混合端口 7897"
+        >
+          7897
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => onChange("http://127.0.0.1:7890")}
+          title="填入 Clash 经典默认端口 7890"
+        >
+          7890
+        </button>
+        {value && (
+          <button type="button" className="btn" onClick={() => onChange("")}>
+            清空
+          </button>
+        )}
+      </div>
+      <span className="field-hint">
+        支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
+      </span>
+    </div>
+  );
+}
+
+function hasUnsavedChanges(saved: AppConfig, draft: AppConfig): boolean {
+  return (Object.keys(draft) as (keyof AppConfig)[]).some((key) => draft[key] !== saved[key]);
+}
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [draftConfig, setDraftConfig] = useState<AppConfig>(DEFAULT_CONFIG);
@@ -233,6 +287,11 @@ export default function App() {
   const pendingContentRef = useRef("");
   const pendingReasoningRef = useRef("");
   const flushTimerRef = useRef<number | null>(null);
+  const unsavedSettingsRef = useRef(false);
+
+  useEffect(() => {
+    unsavedSettingsRef.current = hasUnsavedChanges(config, draftConfig);
+  }, [config, draftConfig]);
 
   useEffect(() => {
     void (async () => {
@@ -314,7 +373,8 @@ export default function App() {
           if (verdict === "reset") {
             resetAnswer();
           }
-          if (p.state === "streaming") {
+          // Make room for the answer, but never at the cost of settings still being edited.
+          if (p.state === "streaming" && !unsavedSettingsRef.current) {
             setShowSettings(false);
           }
           if (p.state === "done" || p.state === "error") {
@@ -506,9 +566,8 @@ export default function App() {
   };
 
   const handleLanguageChange = async (newLang: string) => {
-    const next = { ...config, language: newLang };
-    setConfig(next);
-    setDraftConfig(next);
+    setConfig((prev) => ({ ...prev, language: newLang }));
+    setDraftConfig((prev) => ({ ...prev, language: newLang }));
     try {
       await invoke("regenerate_with_language", { language: newLang });
     } catch (err) {
@@ -848,7 +907,11 @@ export default function App() {
         {/* Environment / Hotkey Warning */}
         {sessionInfo && sessionInfo.hotkey_warnings.length > 0 && !showSettings && (
           <div className="banner banner-warning">
-            <span>{sessionInfo.hotkey_warnings[0]}</span>
+            <span>
+              {sessionInfo.hotkey_warnings[0]}
+              {sessionInfo.hotkey_warnings.length > 1 &&
+                `（另有 ${sessionInfo.hotkey_warnings.length - 1} 条警告）`}
+            </span>
             <button
               type="button"
               className="btn"
@@ -932,6 +995,12 @@ export default function App() {
           <div className="settings-panel">
             <h2>模型与快捷键设置</h2>
 
+            {sessionInfo?.hotkey_warnings.map((warning) => (
+              <div className="field-hint warn" key={warning}>
+                {warning}
+              </div>
+            ))}
+
             <div className="form-group">
               <label>模型后端</label>
               <select
@@ -976,51 +1045,11 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="form-group">
-                  <label>代理地址（可选，如 Clash 代理接口）</label>
-                  <div className="input-with-btn">
-                    <input
-                      type="text"
-                      value={draftConfig.agy_proxy}
-                      onChange={(e) =>
-                        setDraftConfig({ ...draftConfig, agy_proxy: e.target.value })
-                      }
-                      placeholder="http://127.0.0.1:7897（留空则沿用系统环境）"
-                    />
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() =>
-                        setDraftConfig({ ...draftConfig, agy_proxy: "http://127.0.0.1:7897" })
-                      }
-                      title="填入 Clash Verge / 默认混合端口 7897"
-                    >
-                      7897
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() =>
-                        setDraftConfig({ ...draftConfig, agy_proxy: "http://127.0.0.1:7890" })
-                      }
-                      title="填入 Clash 经典默认端口 7890"
-                    >
-                      7890
-                    </button>
-                    {draftConfig.agy_proxy && (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => setDraftConfig({ ...draftConfig, agy_proxy: "" })}
-                      >
-                        清空
-                      </button>
-                    )}
-                  </div>
-                  <span className="field-hint">
-                    支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
-                  </span>
-                </div>
+                <ProxyField
+                  value={draftConfig.agy_proxy}
+                  emptyMeans="沿用系统环境"
+                  onChange={(proxy) => setDraftConfig({ ...draftConfig, agy_proxy: proxy })}
+                />
 
                 <div className="form-row">
                   <div className="form-group">
@@ -1114,65 +1143,11 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="form-group">
-                      <label>代理地址（可选，如 Clash 代理接口）</label>
-                      <div className="input-with-btn">
-                        <input
-                          type="text"
-                          value={currentProxy}
-                          onChange={(e) =>
-                            setDraftConfig({
-                              ...draftConfig,
-                              [meta.proxyField]: e.target.value,
-                            })
-                          }
-                          placeholder="http://127.0.0.1:7897（留空则沿用系统环境）"
-                        />
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            setDraftConfig({
-                              ...draftConfig,
-                              [meta.proxyField]: "http://127.0.0.1:7897",
-                            })
-                          }
-                          title="填入 Clash Verge / 默认混合端口 7897"
-                        >
-                          7897
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            setDraftConfig({
-                              ...draftConfig,
-                              [meta.proxyField]: "http://127.0.0.1:7890",
-                            })
-                          }
-                          title="填入 Clash 经典默认端口 7890"
-                        >
-                          7890
-                        </button>
-                        {currentProxy && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              setDraftConfig({
-                                ...draftConfig,
-                                [meta.proxyField]: "",
-                              })
-                            }
-                          >
-                            清空
-                          </button>
-                        )}
-                      </div>
-                      <span className="field-hint">
-                        支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
-                      </span>
-                    </div>
+                    <ProxyField
+                      value={currentProxy}
+                      emptyMeans="沿用系统环境"
+                      onChange={(proxy) => setDraftConfig({ ...draftConfig, [meta.proxyField]: proxy })}
+                    />
 
                     <div className="form-row">
                       <div className="form-group">
@@ -1248,6 +1223,12 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                <ProxyField
+                  value={draftConfig.api_proxy}
+                  emptyMeans="沿用环境变量或 Windows 系统代理"
+                  onChange={(proxy) => setDraftConfig({ ...draftConfig, api_proxy: proxy })}
+                />
 
                 <div className="form-row">
                   <div className="form-group">

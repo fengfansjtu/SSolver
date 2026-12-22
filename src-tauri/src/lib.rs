@@ -88,20 +88,23 @@ pub struct ShotQueues {
 impl ShotQueues {
     /// Applies a captured screenshot to the current question: replaces when `append` is false
     /// (new question) or appends when `append` is true (follow-up screenshot), resetting the
-    /// turn list to a fresh single-turn solve and returning the full screenshot list.
+    /// turn list to a fresh single-turn solve and returning the full screenshot list. An append
+    /// keeps the text of a question that was typed in: the screenshot only adds to it.
     fn apply_capture(
         &mut self,
         img: CapturedImage,
         append: bool,
         req_id: u64,
     ) -> Vec<CapturedImage> {
-        if append {
+        let user_text = if append {
             self.solved.push(img);
+            self.turns.first().and_then(|t| t.user_text.clone())
         } else {
             self.solved = vec![img];
-        }
+            None
+        };
         self.turns = vec![ConversationTurn {
-            user_text: None,
+            user_text,
             answer: String::new(),
             reasoning: String::new(),
         }];
@@ -795,17 +798,17 @@ async fn capture_and_dispatch(app: AppHandle, append: bool) {
         }
     };
 
-    let shots = {
+    let (shots, user_text) = {
         let mut q = state.shots.lock().await;
         if !is_current_request(&state, req_id) {
             return; // cleared or superseded while the screen was being captured
         }
         let shots = q.apply_capture(img, append, req_id);
         q.publish(&app);
-        shots
+        (shots, q.turns.last().and_then(|t| t.user_text.clone()))
     };
     drop(capture_guard);
-    run_solve_pipeline(app, shots, Vec::new(), None, cfg, req_id).await;
+    run_solve_pipeline(app, shots, Vec::new(), user_text, cfg, req_id).await;
 }
 
 pub async fn trigger_capture_and_solve(app: AppHandle) {
@@ -834,9 +837,12 @@ pub async fn perform_clear_session(app: &AppHandle) {
 pub fn trigger_toggle_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
+        let capturing = app.state::<AppState>().capturing.load(Ordering::SeqCst);
         if visible {
             hide_overlay(app, &win);
-        } else {
+        } else if !capturing {
+            // Not during a screen grab: the overlay would end up in the screenshot, and it comes
+            // back by itself right afterwards.
             let (always_on_top, click_through, opacity) = app
                 .state::<AppState>()
                 .config
@@ -1441,6 +1447,24 @@ mod tests {
         let shots = q.apply_capture(mock_shot("first"), true, 1);
         assert_eq!(shots.len(), 1);
         assert_eq!(shots[0].monitor_label, "first");
+    }
+
+    #[test]
+    fn append_capture_keeps_a_typed_question() {
+        let mut q = ShotQueues::default();
+        q.apply_text_prompt("两数之和".into(), false, 1);
+        q.commit_active_stream(1, "A1", "");
+        q.apply_text_prompt("追问".into(), true, 2);
+
+        let shots = q.apply_capture(mock_shot("s1"), true, 3);
+        assert_eq!(shots.len(), 1);
+        assert_eq!(q.turns.len(), 1);
+        assert_eq!(q.turns[0].user_text.as_deref(), Some("两数之和"));
+        assert!(q.turns[0].answer.is_empty());
+
+        // A new screenshot question does not inherit it.
+        q.apply_capture(mock_shot("s2"), false, 4);
+        assert_eq!(q.turns[0].user_text, None);
     }
 
     #[test]

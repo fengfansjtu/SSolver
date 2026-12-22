@@ -2,6 +2,7 @@ export interface AppConfig {
   api_base_url: string;
   api_key: string;
   model: string;
+  api_proxy: string;
   language: string;
   capture_mode: "active_monitor" | "all_monitors" | string;
   hotkey_solve: string;

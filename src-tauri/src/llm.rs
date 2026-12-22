@@ -1,3 +1,4 @@
+use crate::agy::normalize_proxy_url;
 use crate::capture::CapturedImage;
 use crate::config::AppConfig;
 use anyhow::{anyhow, Context, Result};
@@ -5,7 +6,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Read timeout between two chunks of the response body. Deliberately not a total-request timeout:
@@ -13,6 +14,9 @@ use std::time::Duration;
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// The connection test asks the model for a real answer, which a reasoning model or a local model
+/// that still has to be loaded takes a while to give.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Cap on the non-SSE body we keep around for the "proxy ignored stream=true" fallback.
 const MAX_NON_SSE_BODY: usize = 4 * 1024 * 1024;
 
@@ -48,18 +52,83 @@ impl DeltaKind {
     }
 }
 
-/// Shared client so repeated solves reuse pooled connections / TLS sessions.
-fn http_client() -> Result<&'static reqwest::Client> {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c);
-    }
-    let client = reqwest::Client::builder()
+/// Built for every solve rather than shared: the environment / system proxy is read when a client
+/// is created, and people switch it on and off while the overlay keeps running.
+fn http_client(cfg: &AppConfig) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(STREAM_READ_TIMEOUT)
-        .build()
-        .context("Failed to build HTTP client")?;
-    Ok(CLIENT.get_or_init(|| client))
+        .read_timeout(STREAM_READ_TIMEOUT);
+    if is_local_endpoint(&cfg.api_base_url) {
+        builder = builder.no_proxy();
+    } else if let Some(url) = normalize_proxy_url(&cfg.api_proxy) {
+        let proxy = reqwest::Proxy::all(&url)
+            .with_context(|| format!("代理地址无效: {url}"))?
+            .no_proxy(reqwest::NoProxy::from_env());
+        builder = builder.proxy(proxy);
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// Request fields that some models reject with HTTP 400, e.g. reasoning models only accept the
+/// default `temperature`. They are left out once the server has complained about them.
+const OPTIONAL_PARAMS: [&str; 2] = ["temperature", "max_tokens"];
+
+/// `(url, model, field)` combinations known to be rejected, so that only the first solve pays for
+/// the extra round trip.
+static REJECTED_PARAMS: Mutex<Vec<(String, String, &'static str)>> = Mutex::new(Vec::new());
+
+/// Sends a chat completion request and returns the successful response.
+async fn post_chat(
+    client: &reqwest::Client,
+    cfg: &AppConfig,
+    mut payload: Value,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response> {
+    let url = build_chat_completions_url(&cfg.api_base_url);
+    let model = cfg.model.trim();
+    let api_key = cfg.resolved_api_key();
+    let key = |param| (url.clone(), model.to_string(), param);
+
+    if let (Ok(rejected), Some(fields)) = (REJECTED_PARAMS.lock(), payload.as_object_mut()) {
+        fields.retain(|name, _| !rejected.iter().any(|r| *r == key(r.2) && r.2 == name));
+    }
+
+    let mut dropped = Vec::new();
+    loop {
+        let mut req = client.post(&url).json(&payload);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(&api_key);
+        }
+        if let Some(limit) = timeout {
+            req = req.timeout(limit);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("请求模型接口失败: {url}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            if let Ok(mut rejected) = REJECTED_PARAMS.lock() {
+                rejected.extend(dropped.into_iter().map(key));
+            }
+            return Ok(resp);
+        }
+
+        let body = resp.text().await.unwrap_or_default();
+        let blamed = OPTIONAL_PARAMS
+            .into_iter()
+            .find(|p| payload.get(p).is_some() && body.contains(p));
+        match (status.as_u16(), blamed, payload.as_object_mut()) {
+            (400 | 422, Some(param), Some(fields)) => {
+                fields.remove(param);
+                dropped.push(param);
+            }
+            _ => {
+                let preview: String = body.chars().take(400).collect();
+                return Err(anyhow!("模型接口返回错误 HTTP {status}: {preview}"));
+            }
+        }
+    }
 }
 
 pub fn build_chat_completions_url(base_url: &str) -> String {
@@ -263,7 +332,7 @@ fn screenshot_intro(language: &str, count: usize, extra_text: Option<&str>) -> S
         format!("以下 {count} 张按顺序截取的屏幕图片是同一道题目的不同部分，请综合识别。{task}")
     };
     if let Some(extra) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
-        intro.push_str("\n\n用户补充要求：\n");
+        intro.push_str("\n\n用户输入的文字（本题的题目内容或补充要求）：\n");
         intro.push_str(extra);
     }
     intro
@@ -446,23 +515,7 @@ where
         "messages": messages
     });
 
-    let url = build_chat_completions_url(base_url);
-    let mut req = http_client()?.post(&url).json(&payload);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(&api_key);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("请求模型接口失败: {url}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let preview: String = body.chars().take(400).collect();
-        return Err(anyhow!("模型接口返回错误 HTTP {status}: {preview}"));
-    }
+    let resp = post_chat(&http_client(cfg)?, cfg, payload, None).await?;
 
     let mut stream = resp.bytes_stream();
     let mut byte_buf: Vec<u8> = Vec::new();
@@ -577,7 +630,9 @@ pub(crate) fn validate_models_json(body: &str) -> Option<usize> {
 }
 
 pub(crate) fn validate_chat_probe_json(body: &str) -> Result<()> {
-    let parsed: Value = serde_json::from_str(body.trim())
+    // Some relays always answer with a stream; its first chunk is enough here.
+    let json = body.lines().find_map(sse_data).unwrap_or(body);
+    let parsed: Value = serde_json::from_str(json.trim())
         .map_err(|_| anyhow!("接口返回 HTTP 200，但响应不是有效的 JSON（可能地址指向了网页）"))?;
     if let Some(err) = extract_error(&parsed) {
         return Err(anyhow!("接口返回错误: {err}"));
@@ -601,9 +656,16 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     if base_url.is_empty() {
         return Err(anyhow!("请填写 API Base URL"));
     }
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        return Err(anyhow!("请填写模型名称（例如 gpt-4o）"));
+    }
     let api_key = cfg.resolved_api_key();
-    let client = http_client()?;
+    let client = http_client(cfg)?;
 
+    // Only a first look: some services (OpenRouter) list their models for any key, or none, so
+    // the test passes only once the model itself has answered.
+    let mut model_count = None;
     let models_url = build_models_url(base_url);
     let mut req = client.get(&models_url).timeout(TEST_TIMEOUT);
     if !api_key.is_empty() {
@@ -614,9 +676,7 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         let status = resp.status();
         if status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if let Some(count) = validate_models_json(&text) {
-                return Ok(format!("连接成功（/models 返回 {count} 个可用模型）"));
-            }
+            model_count = validate_models_json(&text);
         } else if status.as_u16() == 401 || status.as_u16() == 403 {
             // Some OpenAI-compatible relays disallow GET /models (404/405) or return HTML; fall back to chat/completions probe
             let text = resp.text().await.unwrap_or_default();
@@ -627,31 +687,31 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
         }
     }
 
-    let chat_url = build_chat_completions_url(base_url);
     let probe = json!({
-        "model": cfg.model.trim(),
+        "model": model,
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "ping"}]
     });
-    let mut req = client.post(&chat_url).json(&probe).timeout(TEST_TIMEOUT);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(&api_key);
-    }
-    let resp = req
-        .send()
+    let resp = post_chat(&client, cfg, probe, Some(PROBE_TIMEOUT))
         .await
-        .with_context(|| format!("无法连接到 {chat_url}"))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if status.is_success() {
-        validate_chat_probe_json(&body)?;
-        Ok(format!("连接成功，模型 {} 可响应", cfg.model.trim()))
-    } else {
-        Err(anyhow!(
-            "接口返回 HTTP {status}: {}",
-            body.chars().take(260).collect::<String>()
-        ))
-    }
+        .map_err(|e| {
+            let timed_out = e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout);
+            if timed_out && model_count.is_some() {
+                anyhow!(
+                    "服务可以访问，但模型 {model} 在 {} 秒内没有响应（本地模型首次加载较慢，可稍后重试）",
+                    PROBE_TIMEOUT.as_secs()
+                )
+            } else {
+                e
+            }
+        })?;
+    validate_chat_probe_json(&resp.text().await.unwrap_or_default())?;
+    let count_note = model_count
+        .map(|n| format!("（共 {n} 个可用模型）"))
+        .unwrap_or_default();
+    Ok(format!("连接成功，模型 {model} 可响应{count_note}"))
 }
 
 fn is_local_endpoint(base_url: &str) -> bool {
@@ -803,52 +863,66 @@ mod tests {
             .is_some());
     }
 
-    /// Serves one canned HTTP response on a local port and closes the connection.
-    async fn serve_once(body: &'static str) -> String {
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// Serves the given `(status, body)` responses on a local port, one connection each, and
+    /// records the requests it got.
+    async fn serve(responses: Vec<(u16, &'static str)>) -> (String, Requests) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let requests = Requests::default();
+        let seen = requests.clone();
         tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            // Read the request headers + body (Content-Length) so the client is not reset.
-            let mut req = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = sock.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&req);
-                if let Some(head_end) = text.find("\r\n\r\n") {
-                    let len = text[..head_end]
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    if req.len() >= head_end + 4 + len {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // Read the request headers + body (Content-Length) so the client is not reset.
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
                         break;
                     }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
                 }
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
             }
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            sock.shutdown().await.unwrap();
         });
-        format!("http://{addr}/v1")
+        (format!("http://{addr}/v1"), requests)
     }
 
     async fn solve_against(body: &'static str) -> (Result<()>, String) {
         let cfg = AppConfig {
-            api_base_url: serve_once(body).await,
+            api_base_url: serve(vec![(200, body)]).await.0,
             model: "mock".into(),
             ..AppConfig::default()
         };
+        solve_with(&cfg).await
+    }
+
+    async fn solve_with(cfg: &AppConfig) -> (Result<()>, String) {
         let shots = vec![CapturedImage {
             data_url: "data:image/jpeg;base64,AA==".into(),
             width: 1,
@@ -857,7 +931,7 @@ mod tests {
         }];
         let counter = Arc::new(AtomicU64::new(7));
         let mut out = String::new();
-        let res = stream_solve(&cfg, &shots, &[], None, 7, &counter, |kind, t| {
+        let res = stream_solve(cfg, &shots, &[], None, 7, &counter, |kind, t| {
             if kind == DeltaKind::Content {
                 out.push_str(&t);
             }
@@ -883,6 +957,105 @@ mod tests {
         .await;
         res.unwrap();
         assert_eq!(out, "ok");
+    }
+
+    const STREAMED_OK: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+    const PROBE_OK: &str = r#"{"id":"chatcmpl-1","choices":[{"index":0}]}"#;
+    const NO_TEMPERATURE: &str = r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model.","param":"temperature"}}"#;
+
+    #[tokio::test]
+    async fn a_model_that_rejects_temperature_is_retried_without_it() {
+        let (api_base_url, requests) = serve(vec![
+            (400, NO_TEMPERATURE),
+            (200, STREAMED_OK),
+            (200, STREAMED_OK),
+        ])
+        .await;
+        let cfg = AppConfig {
+            api_base_url,
+            model: "reasoning-model".into(),
+            ..AppConfig::default()
+        };
+        for _ in 0..2 {
+            let (res, out) = solve_with(&cfg).await;
+            res.unwrap();
+            assert_eq!(out, "ok");
+        }
+        // The second solve already knows and does not send it at all.
+        let with_temperature: Vec<bool> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.contains("temperature"))
+            .collect();
+        assert_eq!(with_temperature, [true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_http_error_is_reported_without_a_retry() {
+        let (api_base_url, requests) =
+            serve(vec![(400, r#"{"error":{"message":"image too large"}}"#)]).await;
+        let cfg = AppConfig {
+            api_base_url,
+            model: "mock".into(),
+            ..AppConfig::default()
+        };
+        let err = solve_with(&cfg).await.0.unwrap_err().to_string();
+        assert!(err.contains("400") && err.contains("image too large"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connection_test_is_not_satisfied_by_a_public_model_list() {
+        const MODELS: &str = r#"{"data":[{"id":"a"},{"id":"b"}]}"#;
+        let test = |responses| async {
+            let cfg = AppConfig {
+                api_base_url: serve(responses).await.0,
+                api_key: "sk-fake".into(),
+                model: "a".into(),
+                ..AppConfig::default()
+            };
+            test_connection(&cfg).await
+        };
+
+        let bad_key = r#"{"error":{"message":"No auth credentials found"}}"#;
+        let err = test(vec![(200, MODELS), (401, bad_key)]).await.unwrap_err();
+        assert!(err.to_string().contains("No auth credentials found"));
+
+        let msg = test(vec![(200, MODELS), (200, PROBE_OK)]).await.unwrap();
+        assert!(msg.contains("模型 a 可响应") && msg.contains('2'));
+
+        // No model list, `max_tokens` rejected, and a relay that always streams.
+        let no_max_tokens = r#"{"error":{"message":"Unsupported parameter: 'max_tokens'"}}"#;
+        test(vec![(404, ""), (400, no_max_tokens), (200, STREAMED_OK)])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_proxy_is_used_except_for_local_endpoints() {
+        let (proxy, proxied) = serve(vec![(200, STREAMED_OK)]).await;
+        let mut cfg = AppConfig {
+            api_base_url: "http://api.example.test/v1".into(),
+            api_key: "sk-x".into(),
+            // Without a scheme, as people copy it from their proxy app.
+            api_proxy: proxy
+                .trim_start_matches("http://")
+                .trim_end_matches("/v1")
+                .into(),
+            model: "mock".into(),
+            ..AppConfig::default()
+        };
+        solve_with(&cfg).await.0.unwrap();
+        assert!(proxied.lock().unwrap()[0]
+            .starts_with("POST http://api.example.test/v1/chat/completions "));
+
+        let (local, direct) = serve(vec![(200, STREAMED_OK)]).await;
+        cfg.api_base_url = local;
+        solve_with(&cfg).await.0.unwrap();
+        assert!(direct.lock().unwrap()[0].starts_with("POST /v1/chat/completions "));
+        assert_eq!(proxied.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -925,6 +1098,23 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("给定数组求两数之和"));
+    }
+
+    #[test]
+    fn build_messages_sends_typed_question_together_with_its_screenshots() {
+        let shots = vec![CapturedImage {
+            data_url: "data:image/jpeg;base64,AA==".into(),
+            width: 100,
+            height: 100,
+            monitor_label: "m1".into(),
+        }];
+        let msgs = build_messages(&AppConfig::default(), &shots, &[], Some("两数之和")).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("两数之和"));
+        assert_eq!(msgs[1]["content"][1]["type"], "image_url");
     }
 
     #[test]

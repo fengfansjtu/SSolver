@@ -9,6 +9,9 @@ pub struct AppConfig {
     pub api_base_url: String,
     pub api_key: String,
     pub model: String,
+    /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) for the OpenAI-compatible API backend
+    /// (empty = environment variables / system proxy).
+    pub api_proxy: String,
     pub language: String,
     pub capture_mode: String,
     pub hotkey_solve: String,
@@ -56,6 +59,7 @@ impl Default for AppConfig {
             api_base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: "gpt-4o".to_string(),
+            api_proxy: String::new(),
             language: "C++".to_string(),
             capture_mode: "active_monitor".to_string(),
             hotkey_solve: "Alt+Shift+S".to_string(),
@@ -214,7 +218,9 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
     };
 
     let text = String::from_utf8_lossy(&bytes);
-    let parse_err = match serde_json::from_str::<AppConfig>(&text) {
+    // Some Windows editors save UTF-8 with a byte order mark, which serde_json rejects.
+    let text = text.trim_start_matches('\u{feff}');
+    let parse_err = match serde_json::from_str::<AppConfig>(text) {
         Ok(cfg) => {
             return LoadedConfig {
                 config: cfg,
@@ -227,7 +233,7 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
 
     // Parse failure: keep a byte-exact backup, then recover every field that is still valid.
     let backup = backup_path(path);
-    let (config, dropped) = salvage_config(&text);
+    let (config, dropped) = salvage_config(text);
     match fs::write(&backup, &bytes) {
         Ok(()) => {
             // The original is safe in the backup, so write the repaired config back once: the next
@@ -439,6 +445,28 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn byte_order_mark_does_not_reset_the_config() {
+        let dir = temp_dir("bom");
+        let path = dir.join("config.json");
+        fs::write(&path, "\u{feff}{\"api_key\":\"sk-x\",\"language\":\"Go\"}").unwrap();
+        let loaded = load_config_from(&path);
+        assert!(loaded.warning.is_none(), "{:?}", loaded.warning);
+        assert_eq!(loaded.config.api_key, "sk-x");
+        assert_eq!(loaded.config.language, "Go");
+
+        // A bad field next to the mark must not cost the valid ones either.
+        fs::write(
+            &path,
+            "\u{feff}{\"api_key\":\"sk-x\",\"http_port\":\"oops\"}",
+        )
+        .unwrap();
+        let loaded = load_config_from(&path);
+        assert!(loaded.warning.as_deref().unwrap().contains("http_port"));
+        assert_eq!(loaded.config.api_key, "sk-x");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -85,6 +85,23 @@ fn capture_platform_image(capture_mode: &str) -> Result<(DynamicImage, String)> 
     }
 }
 
+/// Extracts one colour channel of an X11 pixel as 8 bits. Screens with 10 bits per channel
+/// (depth 30) need scaling: keeping only the low byte turns their colours into noise.
+#[cfg(any(target_os = "linux", test))]
+fn x11_channel(raw: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max = mask >> shift;
+    let value = (raw & mask) >> shift;
+    if max == 255 {
+        value as u8
+    } else {
+        ((u64::from(value) * 255 + u64::from(max) / 2) / u64::from(max)) as u8
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn capture_linux_x11(capture_mode: &str) -> Result<(DynamicImage, String)> {
     use x11rb::connection::Connection;
@@ -184,9 +201,6 @@ fn capture_linux_x11(capture_mode: &str) -> Result<(DynamicImage, String)> {
     let big_endian_image = setup.image_byte_order == x11rb::protocol::xproto::ImageOrder::MSB_FIRST;
 
     if bpp == 4 {
-        let r_shift = r_mask.trailing_zeros();
-        let g_shift = g_mask.trailing_zeros();
-        let b_shift = b_mask.trailing_zeros();
         for (i, pixel) in rgb.pixels_mut().enumerate() {
             let off = i * 4;
             let raw = if big_endian_image {
@@ -194,10 +208,11 @@ fn capture_linux_x11(capture_mode: &str) -> Result<(DynamicImage, String)> {
             } else {
                 u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
             };
-            let r = ((raw & r_mask) >> r_shift) as u8;
-            let g = ((raw & g_mask) >> g_shift) as u8;
-            let b = ((raw & b_mask) >> b_shift) as u8;
-            *pixel = image::Rgb([r, g, b]);
+            *pixel = image::Rgb([
+                x11_channel(raw, r_mask),
+                x11_channel(raw, g_mask),
+                x11_channel(raw, b_mask),
+            ]);
         }
     } else if bpp == 3 {
         for (i, pixel) in rgb.pixels_mut().enumerate() {
@@ -465,6 +480,23 @@ mod tests {
         assert_eq!(res.width, 1920);
         assert_eq!(res.height, 1080);
         assert_eq!(res.monitor_label, "TestMon");
+    }
+
+    #[test]
+    fn x11_channels_scale_to_eight_bits() {
+        let rgb = |raw, masks: [u32; 3]| masks.map(|m| x11_channel(raw, m));
+
+        let depth24 = [0x00FF_0000, 0x0000_FF00, 0x0000_00FF];
+        assert_eq!(rgb(0x0012_80FE, depth24), [0x12, 0x80, 0xFE]);
+
+        let depth30 = [0x3FF0_0000, 0x000F_FC00, 0x0000_03FF];
+        assert_eq!(rgb(0x3FFF_FFFF, depth30), [255, 255, 255]);
+        assert_eq!(rgb(0, depth30), [0, 0, 0]);
+        // Red at full, green at half, blue at a quarter of the 10-bit range.
+        assert_eq!(
+            rgb((1023 << 20) | (512 << 10) | 256, depth30),
+            [255, 128, 64]
+        );
     }
 
     #[cfg(target_os = "linux")]
