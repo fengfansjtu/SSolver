@@ -1,15 +1,209 @@
-//! Child-process and temp-file handling shared by the local CLI backends.
+//! Everything the local CLI backends share: finding the executable, handing over screenshots,
+//! running it with timeouts, and turning its failures into readable errors.
 
-use crate::agy::decode_data_url;
 use crate::capture::CapturedImage;
-use anyhow::{Context, Result};
+use crate::config::AppConfig;
+use crate::llm::DeltaKind;
+use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+
+fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(s) = p.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
+fn absolutize_file(p: &Path) -> PathBuf {
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    });
+    strip_windows_verbatim_prefix(abs)
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_pe_binary(path: &Path) -> bool {
+    use std::io::Read;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    matches!(file.read_exact(&mut magic), Ok(())) && magic == *b"MZ"
+}
+
+fn resolve_candidate_path(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if path.extension().is_some() {
+            return path.is_file().then(|| absolutize_file(path));
+        }
+        for ext in ["exe", "cmd", "bat", "com"] {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".");
+            os.push(ext);
+            let with_ext = PathBuf::from(os);
+            if with_ext.is_file() {
+                return Some(absolutize_file(&with_ext));
+            }
+        }
+        is_windows_pe_binary(path).then(|| absolutize_file(path))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.is_file().then(|| absolutize_file(path))
+    }
+}
+
+fn find_executable_in_dir(dir: &Path, candidate: &str) -> Option<PathBuf> {
+    resolve_candidate_path(&dir.join(candidate))
+}
+
+/// Resolves a CLI executable path from user config, `PATH`, or common user-local install dirs,
+/// always returning an absolute path when possible so `current_dir` overrides in child spawns still work.
+pub(crate) fn resolve_cli_binary(configured: &str, default_name: &str) -> Option<PathBuf> {
+    let raw = configured.trim();
+    let candidate = if raw.is_empty() { default_name } else { raw };
+
+    if candidate.contains('/') || candidate.contains('\\') {
+        return resolve_candidate_path(Path::new(candidate));
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if let Some(found) = find_executable_in_dir(&dir, candidate) {
+                return Some(found);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let npm_dir = PathBuf::from(app_data).join("npm");
+            if let Some(found) = find_executable_in_dir(&npm_dir, candidate) {
+                return Some(found);
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            let local_bin = home.join(".local").join("bin");
+            if let Some(found) = find_executable_in_dir(&local_bin, candidate) {
+                return Some(found);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(home) = dirs::home_dir() {
+        for dir in [
+            home.join(".local").join("bin"),
+            home.join(".npm-global").join("bin"),
+        ] {
+            if let Some(found) = find_executable_in_dir(&dir, candidate) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+/// Decodes a `data:image/...;base64,...` URL into raw bytes.
+pub(crate) fn decode_data_url(data_url: &str) -> Result<Vec<u8>> {
+    let b64 = match data_url.split_once(";base64,") {
+        Some((_, payload)) => payload,
+        None => data_url,
+    };
+    BASE64
+        .decode(b64.trim())
+        .context("Failed to decode screenshot base64 payload")
+}
+
+/// Normalizes an optional proxy setting (e.g. `127.0.0.1:7897` -> `http://127.0.0.1:7897`).
+pub(crate) fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn merged_no_proxy(existing: Option<&str>) -> String {
+    let mut items: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for host in ["localhost", "127.0.0.1", "::1"] {
+        if !items
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(host))
+        {
+            items.push(host.to_string());
+        }
+    }
+    items.join(",")
+}
+
+pub(crate) fn configure_command(bin: &Path, proxy: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    if let Some(proxy_url) = normalize_proxy_url(proxy) {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(key, &proxy_url);
+        }
+        let existing_no_proxy = std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok());
+        let no_proxy = merged_no_proxy(existing_no_proxy.as_deref());
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// How long a CLI may take to exit after it reported completion. The answer is already final by
 /// then, so a CLI that lingers (or a helper that keeps its pipes open) must not hold it back.
-pub(crate) const DONE_EXIT_GRACE: Duration = Duration::from_millis(1500);
+const DONE_EXIT_GRACE: Duration = Duration::from_millis(1500);
 
 /// A CLI process together with everything it started. npm installs put a node or `.cmd` launcher
 /// in front of the real program, so killing only the direct child leaves the request running.
@@ -159,18 +353,351 @@ pub(crate) fn write_temp_screenshots(
     Ok((dir, paths))
 }
 
+pub(crate) enum LineAction {
+    Continue,
+    /// A problem the CLI may still recover from; only reported if the run then fails.
+    Notice(String),
+    Done,
+    Error(String),
+}
+
+/// How long a CLI may take. Reasoning models can stay silent for minutes (Codex only reports
+/// finished items), so the limits follow the user's setting instead of being fixed.
+#[derive(Debug, Clone, Copy)]
+pub struct CliTimeouts {
+    /// Longest silence between two output lines.
+    pub idle: Duration,
+    pub total: Duration,
+    /// How long the process may take to exit once its output ended.
+    pub exit: Duration,
+}
+
+impl CliTimeouts {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        let total = Duration::from_secs(u64::from(cfg.clamped_cli_timeout_secs()));
+        Self {
+            idle: total / 2,
+            total,
+            exit: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Turns the output lines of one CLI into answer and thinking text.
+pub(crate) trait CliStream {
+    fn handle_line(
+        &mut self,
+        line: &str,
+        on_delta: &mut impl FnMut(DeltaKind, String),
+    ) -> LineAction;
+
+    /// Whether any answer text (not just thinking) has been forwarded.
+    fn answered(&self) -> bool;
+}
+
+/// One CLI invocation, ready to be started.
+pub(crate) struct CliRun<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) login_hint: &'a str,
+    pub(crate) bin: &'a Path,
+    pub(crate) cmd: Command,
+    /// Written to the CLI's stdin; None leaves stdin empty.
+    pub(crate) stdin: Option<String>,
+    pub(crate) request_id: u64,
+    pub(crate) active_counter: &'a AtomicU64,
+    pub(crate) timeouts: CliTimeouts,
+}
+
+/// Runs the CLI and forwards its answer as it arrives. Returns quietly when the request was
+/// superseded, and only reports success once the CLI said it was done and gave an answer.
+pub(crate) async fn run_streaming_cli(
+    run: CliRun<'_>,
+    mut stream: impl CliStream,
+    mut on_delta: impl FnMut(DeltaKind, String),
+) -> Result<()> {
+    let CliRun {
+        label: cli_label,
+        login_hint,
+        bin,
+        mut cmd,
+        stdin,
+        request_id,
+        active_counter,
+        timeouts,
+    } = run;
+    let total_timeout_error = || {
+        anyhow!(
+            "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试，或在设置中调大 CLI 超时",
+            timeouts.total.as_secs()
+        )
+    };
+
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    ProcessTree::prepare(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
+    // Declared after `child` so that it is dropped first when the task is aborted: the tree has to
+    // be killed before its leader is reaped.
+    let mut tree = ProcessTree::attach(&child);
+
+    if let (Some(mut stdin_pipe), Some(text)) = (child.stdin.take(), stdin) {
+        tokio::spawn(async move {
+            let _ = stdin_pipe.write_all(text.as_bytes()).await;
+            let _ = stdin_pipe.flush().await;
+            drop(stdin_pipe);
+        });
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("无法读取 {cli_label} 标准输出"))?;
+    let mut stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let _ = err_pipe.read_to_string(&mut buf).await;
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut got_done = false;
+    let mut last_notice: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + timeouts.total;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            terminate(&mut child, &mut tree).await;
+            return Err(total_timeout_error());
+        }
+
+        let wait_limit = timeouts.idle.min(remaining);
+        let hit_total = remaining <= timeouts.idle;
+        let next = match tokio::time::timeout(wait_limit, lines.next_line()).await {
+            Ok(res) => res.with_context(|| format!("读取 {cli_label} 输出流失败"))?,
+            Err(_) => {
+                terminate(&mut child, &mut tree).await;
+                if hit_total {
+                    return Err(total_timeout_error());
+                }
+                return Err(anyhow!(
+                    "{cli_label} 长时间无响应（超过 {}s 无输出），已终止进程；模型思考较久时可在设置中调大 CLI 超时",
+                    timeouts.idle.as_secs()
+                ));
+            }
+        };
+
+        let Some(line) = next else {
+            break;
+        };
+
+        if active_counter.load(Ordering::SeqCst) != request_id {
+            terminate(&mut child, &mut tree).await;
+            return Ok(());
+        }
+
+        match stream.handle_line(&line, &mut on_delta) {
+            LineAction::Continue => {}
+            LineAction::Notice(msg) => last_notice = Some(msg),
+            LineAction::Done => {
+                // The answer is final: do not wait for EOF, which a helper process that inherited
+                // the pipe can hold back until the idle timeout turns it into an error.
+                got_done = true;
+                break;
+            }
+            LineAction::Error(err) => {
+                terminate(&mut child, &mut tree).await;
+                return Err(anyhow!("{cli_label} 执行失败：{err}"));
+            }
+        }
+    }
+
+    let exit_limit = if got_done {
+        DONE_EXIT_GRACE.min(timeouts.exit)
+    } else {
+        timeouts.exit
+    };
+    let status = match tokio::time::timeout(exit_limit, child.wait()).await {
+        Ok(res) => {
+            tree.release();
+            res.with_context(|| format!("等待 {cli_label} 退出失败"))?
+        }
+        Err(_) => {
+            terminate(&mut child, &mut tree).await;
+            if got_done {
+                return check_cli_answer(cli_label, login_hint, stream.answered(), true);
+            }
+            return Err(anyhow!(
+                "{cli_label} 进程未在 {}s 内退出，已终止",
+                timeouts.exit.as_secs()
+            ));
+        }
+    };
+
+    if active_counter.load(Ordering::SeqCst) != request_id {
+        return Ok(());
+    }
+    if !got_done && !status.success() {
+        // Bounded: a process the CLI left behind can keep stderr open indefinitely.
+        let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let detail = match last_notice {
+            Some(notice) => format!("{notice}\n{stderr_text}"),
+            None => stderr_text,
+        };
+        return Err(friendly_cli_error(
+            cli_label,
+            login_hint,
+            &detail,
+            status.code(),
+        ));
+    }
+    if let Some(notice) = last_notice.filter(|_| !got_done) {
+        return Err(anyhow!("{cli_label} 执行失败：{notice}"));
+    }
+
+    check_cli_answer(cli_label, login_hint, stream.answered(), got_done)
+}
+
+async fn terminate(child: &mut Child, tree: &mut ProcessTree) {
+    tree.kill();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+/// A run only counts as finished when the CLI said so and an actual answer arrived.
+fn check_cli_answer(
+    cli_label: &str,
+    login_hint: &str,
+    received_answer: bool,
+    got_done: bool,
+) -> Result<()> {
+    match (received_answer, got_done) {
+        (true, true) => Ok(()),
+        (true, false) => Err(anyhow!(
+            "{cli_label} 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
+        )),
+        (false, true) => Err(anyhow!(
+            "{cli_label} 没有给出最终答案，可点「重生成」重试或更换模型"
+        )),
+        (false, false) => Err(anyhow!(
+            "{cli_label} 未返回任何内容（{login_hint}，或检查网络代理设置）"
+        )),
+    }
+}
+
+pub(crate) fn format_cli_missing_error(display_name: &str, configured_path: &str) -> anyhow::Error {
+    if configured_path.trim().is_empty() {
+        anyhow!("未找到本机 {display_name}（请确认已安装并在 PATH 中，或在设置中指定路径）")
+    } else {
+        anyhow!(
+            "未找到本机 {display_name}（当前路径配置：{}），请先安装或在设置中指定正确路径",
+            configured_path.trim()
+        )
+    }
+}
+
+pub(crate) fn friendly_cli_error(
+    cli_label: &str,
+    login_hint: &str,
+    raw: &str,
+    exit_code: Option<i32>,
+) -> anyhow::Error {
+    let lower = raw.to_lowercase();
+    if lower.contains("unknown option") || lower.contains("unexpected argument") {
+        return anyhow!(
+            "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
+            raw.trim().chars().take(180).collect::<String>()
+        );
+    }
+    if lower.contains("not logged in")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("api key")
+        || lower.contains("login")
+    {
+        return anyhow!(
+            "{cli_label} 认证失败，{login_hint}（{}）",
+            raw.chars().take(180).collect::<String>()
+        );
+    }
+    if raw.trim().is_empty() {
+        anyhow!("{cli_label} 执行失败（exit {exit_code:?}）")
+    } else {
+        anyhow!(
+            "{cli_label} 执行失败（exit {exit_code:?}）: {}",
+            raw.trim().chars().take(260).collect::<String>()
+        )
+    }
+}
+
+/// Stand-ins for the real CLIs, shared by the tests of every backend.
+#[cfg(all(test, unix))]
+pub(crate) mod mock {
+    use super::*;
+
+    pub(crate) struct ScriptDir(pub(crate) PathBuf);
+    impl Drop for ScriptDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn make_mock_script(name: &str, body: &str) -> (ScriptDir, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ssolver_mock_{name}_{}",
+            crate::config::generate_token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.txt");
+        std::fs::write(&source, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        // Let another process write the executable: a write handle opened here can leak into a
+        // child that a parallel test forks, and running the script then fails with ETXTBSY.
+        let script = dir.join("mock_cli.sh");
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&source, &script])
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        (ScriptDir(dir), script)
+    }
+
+    pub(crate) fn sample_shots() -> Vec<CapturedImage> {
+        vec![CapturedImage::for_test("Test")]
+    }
+
+    pub(crate) fn timeouts(idle: Duration) -> CliTimeouts {
+        CliTimeouts {
+            idle,
+            total: Duration::from_secs(20),
+            exit: Duration::from_secs(5),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn temp_screenshots_are_private_and_removed_on_drop() {
-        let shot = CapturedImage {
-            data_url: "data:image/jpeg;base64,SGVsbG8=".into(),
-            width: 1,
-            height: 1,
-            monitor_label: "m".into(),
-        };
+        let shot = CapturedImage::for_test("m");
         let (dir, paths) = write_temp_screenshots("test", &[shot.clone(), shot]).unwrap();
         assert_eq!(paths.len(), 2);
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"Hello");
@@ -184,5 +711,140 @@ mod tests {
         let root = dir.path().to_path_buf();
         drop(dir);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn decode_data_url_decodes_base64_payload() {
+        let url = "data:image/jpeg;base64,SGVsbG8=";
+        let bytes = decode_data_url(url).expect("decode base64");
+        assert_eq!(bytes, b"Hello");
+    }
+
+    #[test]
+    fn outdated_cli_gets_an_upgrade_hint() {
+        for raw in [
+            "error: unknown option '--tools'",
+            "error: unexpected argument '--ephemeral' found",
+        ] {
+            let msg = friendly_cli_error("X", "请登录", raw, Some(1)).to_string();
+            assert!(msg.contains("版本过旧"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn timeouts_follow_the_setting_within_bounds() {
+        let secs = |cli_timeout_secs| {
+            let t = CliTimeouts::from_config(&AppConfig {
+                cli_timeout_secs,
+                ..AppConfig::default()
+            });
+            (t.idle.as_secs(), t.total.as_secs())
+        };
+        assert_eq!(secs(AppConfig::default().cli_timeout_secs), (300, 600));
+        assert_eq!(secs(1200), (600, 1200));
+        assert_eq!(secs(0), (30, 60));
+        assert_eq!(secs(u32::MAX), (1800, 3600));
+    }
+
+    #[cfg(target_os = "windows")]
+    mod windows_cli_tests {
+        use super::*;
+
+        struct TempWinDir(PathBuf);
+        impl Drop for TempWinDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn make_temp_dir(tag: &str) -> TempWinDir {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ssolver_win_cli_{}_{}_{}",
+                tag,
+                std::process::id(),
+                nanos
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempWinDir(dir)
+        }
+
+        #[test]
+        fn resolve_cli_binary_skips_posix_shim_and_strips_verbatim_prefix() {
+            let dir = make_temp_dir("shim");
+            let posix_shim = dir.0.join("codex");
+            std::fs::write(&posix_shim, "#!/bin/sh\necho posix\n").unwrap();
+
+            // A lone extensionless POSIX shell script is not a valid Win32 binary.
+            assert_eq!(resolve_candidate_path(&posix_shim), None);
+
+            // When `<name>.cmd` sits next to the POSIX shim (standard npm layout), pick `.cmd`
+            // without a `\\?\` verbatim prefix.
+            let cmd_shim = dir.0.join("codex.cmd");
+            std::fs::write(&cmd_shim, "@echo off\necho 1.0\n").unwrap();
+            let resolved = resolve_candidate_path(&posix_shim).expect("resolves .cmd");
+            assert_eq!(resolved.extension().and_then(|e| e.to_str()), Some("cmd"));
+            assert!(
+                !resolved.to_string_lossy().starts_with(r"\\?\"),
+                "unexpected verbatim prefix in {}",
+                resolved.display()
+            );
+
+            // `.exe` takes precedence over `.cmd` when both exist.
+            let exe_bin = dir.0.join("codex.exe");
+            std::fs::write(&exe_bin, b"MZfake-exe").unwrap();
+            let resolved_exe = resolve_candidate_path(&posix_shim).expect("resolves .exe");
+            assert_eq!(
+                resolved_exe.extension().and_then(|e| e.to_str()),
+                Some("exe")
+            );
+        }
+
+        #[tokio::test]
+        async fn configure_command_executes_resolved_cmd_shim() {
+            let dir = make_temp_dir("exec_cmd");
+            std::fs::write(dir.0.join("tool"), "#!/bin/sh\necho bad\n").unwrap();
+            std::fs::write(dir.0.join("tool.cmd"), "@echo off\necho mock-cli 1.0.0\n").unwrap();
+
+            let direct_target = dir.0.join("tool");
+            let resolved =
+                resolve_cli_binary(&direct_target.to_string_lossy(), "tool").expect("cmd shim");
+            let output = configure_command(&resolved, "")
+                .arg("--version")
+                .output()
+                .await
+                .expect("execute .cmd shim");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("mock-cli 1.0.0"),
+                "unexpected stdout: {stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_proxy_url_handles_empty_bare_host_and_schemes() {
+        assert_eq!(normalize_proxy_url("  "), None);
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:7891"),
+            Some("socks5://127.0.0.1:7891".to_string())
+        );
+    }
+
+    #[test]
+    fn merged_no_proxy_ensures_loopback_entries_without_duplicates() {
+        assert_eq!(
+            merged_no_proxy(Some("localhost,example.com")),
+            "localhost,example.com,127.0.0.1,::1"
+        );
+        assert_eq!(merged_no_proxy(None), "localhost,127.0.0.1,::1");
     }
 }

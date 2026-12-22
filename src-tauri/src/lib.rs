@@ -1,18 +1,22 @@
 pub mod agy;
+mod auto_height;
 pub mod capture;
 mod cli_process;
+mod cli_prompt;
 pub mod cli_providers;
 pub mod config;
 pub mod focus;
 pub mod http_api;
 pub mod llm;
 
-use capture::CapturedImage;
+use auto_height::AutoHeight;
+use capture::{CapturedImage, ShotPreview};
+use cli_process::CliTimeouts;
 use config::{
     config_file_path, detect_desktop_env, detect_session_type, load_config, save_config, AppConfig,
     LoadedConfig, SessionInfo,
 };
-use http_api::{spawn_http_server, ActionDispatcher, HttpState};
+use http_api::{bind_local, spawn_http_server, ActionDispatcher, HttpState};
 use llm::ConversationTurn;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +25,7 @@ use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{Mutex, RwLock};
 
@@ -49,12 +53,18 @@ struct ClickThroughPayload {
     enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct HeightModePayload {
+    /// True while the window keeps the height the user gave it.
+    manual: bool,
+}
+
 /// Snapshot of the current question's screenshots and conversation turns. `version` grows with
 /// every change, so the UI can drop a snapshot that arrives after a newer one.
 #[derive(Debug, Clone, Serialize)]
 struct ShotsPayload {
     version: u64,
-    solved: Vec<CapturedImage>,
+    solved: Vec<ShotPreview>,
     /// Completed turns prior to the active turn.
     history: Vec<ConversationTurn>,
     /// User prompt of the active (latest) turn, if any.
@@ -86,21 +96,21 @@ pub struct ShotQueues {
 }
 
 impl ShotQueues {
-    /// Applies a captured screenshot to the current question: replaces when `append` is false
+    /// Applies the captured screenshots (one per monitor) to the current question: replaces when `append` is false
     /// (new question) or appends when `append` is true (follow-up screenshot), resetting the
     /// turn list to a fresh single-turn solve and returning the full screenshot list. An append
     /// keeps the text of a question that was typed in: the screenshot only adds to it.
     fn apply_capture(
         &mut self,
-        img: CapturedImage,
+        shots: Vec<CapturedImage>,
         append: bool,
         req_id: u64,
     ) -> Vec<CapturedImage> {
         let user_text = if append {
-            self.solved.push(img);
+            self.solved.extend(shots);
             self.turns.first().and_then(|t| t.user_text.clone())
         } else {
-            self.solved = vec![img];
+            self.solved = shots;
             None
         };
         self.turns = vec![ConversationTurn {
@@ -189,7 +199,7 @@ impl ShotQueues {
             "shots-updated",
             ShotsPayload {
                 version: self.version,
-                solved: self.solved.clone(),
+                solved: self.solved.iter().map(CapturedImage::preview).collect(),
                 history,
                 active_user_text,
             },
@@ -223,6 +233,9 @@ pub struct AppState {
     pub config_warning: std::sync::Mutex<Option<String>>,
     /// False while an unreadable config file must not be overwritten by implicit saves.
     pub config_persist: AtomicBool,
+    /// Set when the local HTTP API could not be started, shown in the UI.
+    pub http_warning: Option<String>,
+    pub auto_height: std::sync::Mutex<AutoHeight>,
     /// True when Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeded on the overlay.
     pub capture_excluded: Arc<AtomicBool>,
 }
@@ -573,7 +586,7 @@ fn wayland_hint(cfg: &AppConfig) -> String {
 async fn capture_with_hidden_overlay(
     app: &AppHandle,
     cfg: &AppConfig,
-) -> anyhow::Result<CapturedImage> {
+) -> anyhow::Result<Vec<CapturedImage>> {
     let main_win = app.get_webview_window("main");
     let excluded = cfg.exclude_from_capture
         && app
@@ -624,11 +637,7 @@ async fn capture_with_hidden_overlay(
         }
     }
 
-    match capture_res {
-        Ok(Ok(img)) => Ok(img),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(e),
-    }
+    capture_res?
 }
 
 async fn run_solve_pipeline(
@@ -688,6 +697,7 @@ async fn run_solve_pipeline(
                 },
             );
         };
+        let timeouts = CliTimeouts::from_config(&cfg);
         let res = match cfg.provider.as_str() {
             "agy_cli" => {
                 agy::stream_solve_agy(
@@ -697,6 +707,7 @@ async fn run_solve_pipeline(
                     user_text.as_deref(),
                     req_id,
                     &counter,
+                    timeouts,
                     emit_delta,
                 )
                 .await
@@ -709,6 +720,7 @@ async fn run_solve_pipeline(
                     user_text.as_deref(),
                     req_id,
                     &counter,
+                    timeouts,
                     emit_delta,
                 )
                 .await
@@ -721,6 +733,7 @@ async fn run_solve_pipeline(
                     user_text.as_deref(),
                     req_id,
                     &counter,
+                    timeouts,
                     emit_delta,
                 )
                 .await
@@ -776,8 +789,8 @@ async fn capture_and_dispatch(app: AppHandle, append: bool) {
 
     let captured = capture_with_hidden_overlay(&app, &cfg).await;
 
-    let img = match captured {
-        Ok(img) => img,
+    let captured = match captured {
+        Ok(shots) => shots,
         Err(err) => {
             drop(capture_guard);
             if is_current_request(&state, req_id) {
@@ -803,7 +816,7 @@ async fn capture_and_dispatch(app: AppHandle, append: bool) {
         if !is_current_request(&state, req_id) {
             return; // cleared or superseded while the screen was being captured
         }
-        let shots = q.apply_capture(img, append, req_id);
+        let shots = q.apply_capture(captured, append, req_id);
         q.publish(&app);
         (shots, q.turns.last().and_then(|t| t.user_text.clone()))
     };
@@ -835,30 +848,45 @@ pub async fn perform_clear_session(app: &AppHandle) {
 }
 
 pub fn trigger_toggle_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let visible = win.is_visible().unwrap_or(false);
-        let capturing = app.state::<AppState>().capturing.load(Ordering::SeqCst);
-        if visible {
-            hide_overlay(app, &win);
-        } else if !capturing {
-            // Not during a screen grab: the overlay would end up in the screenshot, and it comes
-            // back by itself right afterwards.
-            let (always_on_top, click_through, opacity) = app
-                .state::<AppState>()
-                .config
-                .try_read()
-                .map(|c| (c.always_on_top, c.click_through, c.clamped_opacity()))
-                .unwrap_or((true, false, 0.85));
-            show_overlay(
-                app,
-                &win,
-                always_on_top,
-                click_through,
-                opacity,
-                ShowMode::Activate,
-            );
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    if win.is_visible().unwrap_or(false) {
+        hide_overlay(app, &win);
+    } else {
+        activate_overlay(app);
+    }
+}
+
+/// Brings the overlay up because the user asked for it. Not during a screen grab: the overlay
+/// would end up in the screenshot, and it comes back by itself right afterwards.
+fn activate_overlay(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    if state.capturing.load(Ordering::SeqCst) {
+        return;
+    }
+    if win.is_visible().unwrap_or(false) {
+        // Showing it puts it back where it was hidden, which is not where it is now.
+        if let (Ok(pos), Ok(mut slot)) = (win.inner_position(), state.last_position.lock()) {
+            *slot = Some(pos);
         }
     }
+    let (always_on_top, click_through, opacity) = state
+        .config
+        .try_read()
+        .map(|c| (c.always_on_top, c.click_through, c.clamped_opacity()))
+        .unwrap_or((true, false, 0.85));
+    show_overlay(
+        app,
+        &win,
+        always_on_top,
+        click_through,
+        opacity,
+        ShowMode::Activate,
+    );
 }
 
 pub async fn apply_global_shortcuts(app: &AppHandle, cfg: &AppConfig) {
@@ -1016,7 +1044,8 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
     let cfg = state.config.read().await;
     let session_type = detect_session_type();
     let registered = state.registered_hotkeys.read().await.clone();
-    let warnings = state.hotkey_warnings.read().await.clone();
+    let mut warnings = state.hotkey_warnings.read().await.clone();
+    warnings.extend(state.http_warning.clone());
     let has_env = !std::env::var("OPENAI_API_KEY")
         .unwrap_or_default()
         .trim()
@@ -1025,10 +1054,10 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
     let agy_resolved_path =
         agy::resolve_agy_binary(&cfg.agy_cli_path).map(|p| p.to_string_lossy().to_string());
     let agy_available = agy_resolved_path.is_some();
-    let claude_resolved_path = agy::resolve_cli_binary(&cfg.claude_cli_path, "claude")
+    let claude_resolved_path = cli_process::resolve_cli_binary(&cfg.claude_cli_path, "claude")
         .map(|p| p.to_string_lossy().to_string());
     let claude_available = claude_resolved_path.is_some();
-    let codex_resolved_path = agy::resolve_cli_binary(&cfg.codex_cli_path, "codex")
+    let codex_resolved_path = cli_process::resolve_cli_binary(&cfg.codex_cli_path, "codex")
         .map(|p| p.to_string_lossy().to_string());
     let codex_available = codex_resolved_path.is_some();
 
@@ -1278,16 +1307,17 @@ async fn hide_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Fits the window height to the content, unless the user has resized the window by hand.
 #[tauri::command]
 async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     let Some(win) = app.get_webview_window("main") else {
         return Ok(());
     };
     let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-    let cur_w = win
+    let (cur_w, cur_h) = win
         .inner_size()
-        .map(|s| (s.width as f64 / scale).max(440.0))
-        .unwrap_or(520.0);
+        .map(|s| ((s.width as f64 / scale).max(440.0), s.height as f64 / scale))
+        .unwrap_or((520.0, 260.0));
     let max_h = win
         .current_monitor()
         .ok()
@@ -1296,10 +1326,35 @@ async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
         .unwrap_or(760.0)
         .max(240.0);
     let target_h = height.clamp(150.0, max_h);
+    let allowed = app
+        .state::<AppState>()
+        .auto_height
+        .lock()
+        .is_ok_and(|mut auto| auto.begin_resize(cur_h, target_h));
+    if !allowed {
+        return Ok(()); // the user has set a height of their own
+    }
     win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
         cur_w, target_h,
     )))
     .map_err(|e| format!("调整窗口高度失败: {e}"))?;
+    Ok(())
+}
+
+fn emit_height_mode(app: &AppHandle, manual: bool) {
+    let _ = app.emit("height-mode-changed", HeightModePayload { manual });
+}
+
+/// Lets the window follow its content again after the user had resized it.
+#[tauri::command]
+async fn resume_auto_height(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    if let Ok(mut auto) = state.auto_height.lock() {
+        auto.resume();
+    }
+    emit_height_mode(&app, false);
     Ok(())
 }
 
@@ -1322,6 +1377,10 @@ pub fn run() {
         }
     }
     let shared_config = Arc::new(RwLock::new(initial_config.clone()));
+    let (http_listener, http_warning) = match bind_local(initial_config.http_port) {
+        Ok(listener) => (Some(listener), None),
+        Err(warning) => (None, Some(warning)),
+    };
 
     let app_state = AppState {
         config: shared_config.clone(),
@@ -1335,10 +1394,21 @@ pub fn run() {
         last_position: std::sync::Mutex::new(None),
         config_warning: std::sync::Mutex::new(config_warning),
         config_persist: AtomicBool::new(config_persist),
+        http_warning,
+        auto_height: std::sync::Mutex::new(AutoHeight::default()),
         capture_excluded: Arc::new(AtomicBool::new(false)),
     };
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Two copies would fight over the hotkeys, the HTTP port and the config file, so a second
+    // start only brings up the one that is running. Development builds may run next to it.
+    if !cfg!(debug_assertions) {
+        // Has to be the first plugin, so that nothing else starts in the second copy.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            activate_overlay(app);
+        }));
+    }
+    builder
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -1360,7 +1430,8 @@ pub fn run() {
             set_click_through,
             preview_window_opacity,
             set_window_opacity,
-            set_window_height
+            set_window_height,
+            resume_auto_height
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1373,19 +1444,41 @@ pub fn run() {
                 let _ = win.set_ignore_cursor_events(initial_config.click_through);
                 apply_native_window_opacity(&win, initial_config.clamped_opacity());
                 apply_capture_exclusion(&handle, &win, initial_config.exclude_from_capture);
+
+                let app_handle = handle.clone();
+                let resized_win = win.clone();
+                win.on_window_event(move |event| {
+                    let WindowEvent::Resized(size) = event else {
+                        return;
+                    };
+                    let scale = resized_win.scale_factor().unwrap_or(1.0).max(0.5);
+                    let taken_over = app_handle
+                        .state::<AppState>()
+                        .auto_height
+                        .lock()
+                        .is_ok_and(|mut auto| auto.on_resized(f64::from(size.height) / scale));
+                    if taken_over {
+                        emit_height_mode(&app_handle, true);
+                    }
+                });
             }
 
             if let Err(e) = setup_tray(app) {
                 eprintln!("[SSolver] 初始化系统托盘失败: {e}");
             }
 
-            spawn_http_server(HttpState {
-                dispatcher: Arc::new(TauriDispatcher {
-                    app: handle.clone(),
-                }),
-                config: shared_config.clone(),
-                port,
-            });
+            if let Some(listener) = http_listener {
+                let http_state = HttpState {
+                    dispatcher: Arc::new(TauriDispatcher {
+                        app: handle.clone(),
+                    }),
+                    config: shared_config.clone(),
+                    port,
+                };
+                spawn_http_server(http_state, listener);
+            } else if let Some(warning) = &app.state::<AppState>().http_warning {
+                eprintln!("[SSolver] {warning}");
+            }
 
             tauri::async_runtime::spawn(async move {
                 apply_global_shortcuts(&handle, &cfg_for_shortcuts).await;
@@ -1401,13 +1494,8 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    fn mock_shot(label: &str) -> CapturedImage {
-        CapturedImage {
-            data_url: format!("data:image/jpeg;base64,{label}"),
-            width: 1920,
-            height: 1080,
-            monitor_label: label.to_string(),
-        }
+    fn mock_shot(label: &str) -> Vec<CapturedImage> {
+        vec![CapturedImage::for_test(label)]
     }
 
     #[test]
@@ -1439,6 +1527,17 @@ mod tests {
         assert_eq!(after_second.len(), 2);
         assert_eq!(labels, vec!["s1", "s2", "s3"]);
         assert_eq!(q.solved.len(), 3);
+    }
+
+    #[test]
+    fn every_monitor_of_a_capture_belongs_to_the_question() {
+        let both = || [mock_shot("left"), mock_shot("right")].concat();
+        let mut q = ShotQueues::default();
+        assert_eq!(q.apply_capture(both(), false, 1).len(), 2);
+        let shots = q.apply_capture(both(), true, 2);
+        let labels: Vec<&str> = shots.iter().map(|s| s.monitor_label.as_str()).collect();
+        assert_eq!(labels, ["left", "right", "left", "right"]);
+        assert_eq!(q.apply_capture(both(), false, 3).len(), 2);
     }
 
     #[test]
@@ -1524,19 +1623,10 @@ mod tests {
         assert!(q.turns[1].answer.is_empty());
     }
 
-    fn dummy_shot(label: &str) -> CapturedImage {
-        CapturedImage {
-            data_url: "data:image/jpeg;base64,SGVsbG8=".to_string(),
-            width: 100,
-            height: 100,
-            monitor_label: label.to_string(),
-        }
-    }
-
     #[tokio::test]
     async fn clear_prevents_concurrent_regenerate_from_reviving_stale_shots() {
         let mut initial = ShotQueues::default();
-        initial.apply_capture(dummy_shot("s1"), false, 0);
+        initial.apply_capture(mock_shot("s1"), false, 0);
         let shots = Arc::new(Mutex::new(initial));
         let counter = Arc::new(AtomicU64::new(0));
         let active: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));

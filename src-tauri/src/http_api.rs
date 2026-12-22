@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -135,19 +135,29 @@ async fn handle_click_through(State(state): State<HttpState>) -> Json<Value> {
     Json(json!({ "ok": true, "action": "click-through" }))
 }
 
-pub fn spawn_http_server(state: HttpState) {
-    let port = state.port;
-    tauri::async_runtime::spawn(async move {
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let listener = match tokio::net::TcpListener::bind(addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("[SSolver] Failed to bind local HTTP API on {addr}: {e}");
-                return;
-            }
+/// Reserves the port of the local control API. The error is a message for the user: without the
+/// API, system shortcuts that call it (the only ones possible on Wayland) silently do nothing.
+pub fn bind_local(port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+        let reason = if e.kind() == std::io::ErrorKind::AddrInUse {
+            "该端口已被其他程序占用".to_string()
+        } else {
+            e.to_string()
         };
-        let app = build_router(state);
-        if let Err(e) = axum::serve(listener, app).await {
+        format!(
+            "本地 HTTP 接口启动失败（端口 {port}：{reason}），通过 curl 触发的快捷键不可用。请关闭占用端口的程序，或在设置中更换端口，然后重启 SSolver"
+        )
+    })
+}
+
+pub fn spawn_http_server(state: HttpState, listener: TcpListener) {
+    tauri::async_runtime::spawn(async move {
+        let served = async {
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            axum::serve(listener, build_router(state)).await
+        };
+        if let Err(e) = served.await {
             eprintln!("[SSolver] Local HTTP API server error: {e}");
         }
     });
@@ -287,5 +297,14 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(d.solves.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn occupied_port_is_explained_to_the_user() {
+        let taken = bind_local(0).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let msg = bind_local(port).unwrap_err();
+        assert!(msg.contains(&port.to_string()), "{msg}");
+        assert!(msg.contains("占用"), "{msg}");
     }
 }

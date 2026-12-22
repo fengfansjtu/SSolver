@@ -48,6 +48,9 @@ pub struct AppConfig {
     pub codex_model: String,
     /// Optional proxy URL (e.g. `http://127.0.0.1:7897`) passed to local `codex` CLI subprocesses.
     pub codex_proxy: String,
+    /// Longest a local CLI backend may take for one answer, in seconds. It is stopped earlier when
+    /// it stays silent for half of this.
+    pub cli_timeout_secs: u32,
     /// When true on Windows 10 (2004+) / 11, applies `WDA_EXCLUDEFROMCAPTURE` so screenshots and
     /// screen recordings ignore the overlay without needing to hide it.
     pub exclude_from_capture: bool,
@@ -82,6 +85,7 @@ impl Default for AppConfig {
             codex_cli_path: "codex".to_string(),
             codex_model: String::new(),
             codex_proxy: String::new(),
+            cli_timeout_secs: 600,
             exclude_from_capture: true,
         }
     }
@@ -99,6 +103,10 @@ impl AppConfig {
 
     pub fn clamped_opacity(&self) -> f32 {
         self.window_opacity.clamp(0.15, 1.0)
+    }
+
+    pub fn clamped_cli_timeout_secs(&self) -> u32 {
+        self.cli_timeout_secs.clamp(60, 3600)
     }
 
     /// Returns the user-configured API key, falling back to `OPENAI_API_KEY` from environment.
@@ -401,6 +409,7 @@ mod tests {
         assert_eq!(cfg.codex_cli_path, "codex");
         assert!(cfg.codex_model.is_empty());
         assert!(cfg.codex_proxy.is_empty());
+        assert_eq!(cfg.cli_timeout_secs, 600);
         assert!(cfg.exclude_from_capture);
     }
 

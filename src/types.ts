@@ -25,6 +25,7 @@ export interface AppConfig {
   codex_cli_path: string;
   codex_model: string;
   codex_proxy: string;
+  cli_timeout_secs: number;
   exclude_from_capture: boolean;
 }
 
@@ -52,8 +53,9 @@ export interface SessionInfo {
   codex_resolved_path: string | null;
 }
 
-export interface CapturedImage {
-  data_url: string;
+/** A screenshot as the UI sees it; the full picture stays in the backend. */
+export interface ShotPreview {
+  thumbnail_url: string;
   width: number;
   height: number;
   monitor_label: string;
@@ -79,6 +81,11 @@ export interface ClickThroughEvent {
   enabled: boolean;
 }
 
+export interface HeightModeEvent {
+  /** True while the window keeps the height the user dragged it to. */
+  manual: boolean;
+}
+
 export interface ConversationTurn {
   user_text: string | null;
   answer: string;
@@ -89,7 +96,7 @@ export interface ConversationTurn {
 export interface ShotsUpdatedEvent {
   version: number;
   /** Screenshots for the current question; "重生成" and language switches re-send these, and append/follow-up keeps them. */
-  solved: CapturedImage[];
+  solved: ShotPreview[];
   /** Completed turns prior to the active turn. */
   history: ConversationTurn[];
   /** User prompt of the active (latest) turn, if any. */

@@ -9,11 +9,12 @@ import {
   SUPPORTED_LANGUAGES,
   type AgyModelInfo,
   type AppConfig,
-  type CapturedImage,
   type ClickThroughEvent,
   type ConversationTurn,
+  type HeightModeEvent,
   type ShotsUpdatedEvent,
   type SessionInfo,
+  type ShotPreview,
   type SolveChunkEvent,
   type SolveState,
   type SolveStatusEvent,
@@ -46,6 +47,7 @@ const DEFAULT_CONFIG: AppConfig = {
   codex_cli_path: "codex",
   codex_model: "",
   codex_proxy: "",
+  cli_timeout_secs: 600,
   exclude_from_capture: true,
 };
 
@@ -244,6 +246,36 @@ function ProxyField({
   );
 }
 
+/** Bounds of `cli_timeout_secs`, as enforced by the backend. */
+const CLI_TIMEOUT_MIN = 60;
+const CLI_TIMEOUT_MAX = 3600;
+
+function CliTimeoutField({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+  return (
+    <div className="form-group">
+      <label>本机 CLI 超时（秒）</label>
+      <input
+        type="number"
+        min={CLI_TIMEOUT_MIN}
+        max={CLI_TIMEOUT_MAX}
+        step={60}
+        value={value || ""}
+        onChange={(e) => onChange(Math.max(0, Math.round(Number(e.target.value))))}
+        onBlur={() =>
+          onChange(
+            value
+              ? Math.min(CLI_TIMEOUT_MAX, Math.max(CLI_TIMEOUT_MIN, value))
+              : DEFAULT_CONFIG.cli_timeout_secs,
+          )
+        }
+      />
+      <span className="field-hint">
+        单次解答的最长耗时（{CLI_TIMEOUT_MIN}–{CLI_TIMEOUT_MAX}）；连续一半时间没有任何输出也会终止。
+      </span>
+    </div>
+  );
+}
+
 function hasUnsavedChanges(saved: AppConfig, draft: AppConfig): boolean {
   return (Object.keys(draft) as (keyof AppConfig)[]).some((key) => draft[key] !== saved[key]);
 }
@@ -254,7 +286,7 @@ export default function App() {
   const [configLoaded, setConfigLoaded] = useState(false);
   const [sessionInfo, setSessionInfo] = useState<SessionInfo | null>(null);
   const [solveState, setSolveState] = useState<SolveState>("idle");
-  const [solvedShots, setSolvedShots] = useState<CapturedImage[]>([]);
+  const [solvedShots, setSolvedShots] = useState<ShotPreview[]>([]);
   const [historyTurns, setHistoryTurns] = useState<ConversationTurn[]>([]);
   const [activeUserText, setActiveUserText] = useState<string | null>(null);
   const [composerText, setComposerText] = useState("");
@@ -268,6 +300,7 @@ export default function App() {
   const [testingConn, setTestingConn] = useState(false);
   const [copiedFull, setCopiedFull] = useState(false);
   const [configWarningDismissed, setConfigWarningDismissed] = useState(false);
+  const [manualHeight, setManualHeight] = useState(false);
   const [agyModels, setAgyModels] = useState<AgyModelInfo[]>(DEFAULT_AGY_MODELS);
   const [loadingAgyModels, setLoadingAgyModels] = useState(false);
 
@@ -401,6 +434,9 @@ export default function App() {
           const enabled = event.payload.enabled;
           setConfig((prev) => ({ ...prev, click_through: enabled }));
           setDraftConfig((prev) => ({ ...prev, click_through: enabled }));
+        }),
+        register<HeightModeEvent>("height-mode-changed", (event) => {
+          setManualHeight(event.payload.manual);
         }),
         register<ShotsUpdatedEvent>("shots-updated", (event) => {
           const p = event.payload;
@@ -572,6 +608,17 @@ export default function App() {
       await invoke("regenerate_with_language", { language: newLang });
     } catch (err) {
       setErrorMsg(`切换语言失败: ${String(err)}`);
+    }
+  };
+
+  const handleResumeAutoHeight = async () => {
+    try {
+      await invoke("resume_auto_height");
+      // Heights sent in the meantime were ignored, so the next one has to go out in any case.
+      lastSentHeightRef.current = 0;
+      scheduleAutoResize();
+    } catch (err) {
+      setErrorMsg(`恢复自动高度失败: ${String(err)}`);
     }
   };
 
@@ -777,6 +824,17 @@ export default function App() {
           </div>
 
           <div className="titlebar-actions">
+            {manualHeight && (
+              <button
+                type="button"
+                className="btn btn-icon"
+                onClick={() => void handleResumeAutoHeight()}
+                title="窗口高度已手动调整并保持不变，点击恢复随内容自动伸缩"
+              >
+                自动高度
+              </button>
+            )}
+
             <button
               type="button"
               className="btn btn-icon"
@@ -941,8 +999,12 @@ export default function App() {
         <div className="shot-strip" ref={shotStripRef}>
           <div className="shot-thumbs">
             {solvedShots.map((shot, idx) => (
-              <div className="shot-chip" key={`solved-${idx}`} title="当前题目已发送的截图">
-                <img src={shot.data_url} alt={`当前题截图 ${idx + 1}`} draggable={false} />
+              <div
+                className="shot-chip"
+                key={`solved-${idx}`}
+                title={`当前题目已发送的截图：${shot.monitor_label}`}
+              >
+                <img src={shot.thumbnail_url} alt={`当前题截图 ${idx + 1}`} draggable={false} />
                 <div className="shot-meta">
                   <div>截图 #{idx + 1}</div>
                   <div>
@@ -1051,6 +1113,11 @@ export default function App() {
                   onChange={(proxy) => setDraftConfig({ ...draftConfig, agy_proxy: proxy })}
                 />
 
+                <CliTimeoutField
+                  value={draftConfig.cli_timeout_secs}
+                  onChange={(secs) => setDraftConfig({ ...draftConfig, cli_timeout_secs: secs })}
+                />
+
                 <div className="form-row">
                   <div className="form-group">
                     <label>agy CLI 路径</label>
@@ -1147,6 +1214,11 @@ export default function App() {
                       value={currentProxy}
                       emptyMeans="沿用系统环境"
                       onChange={(proxy) => setDraftConfig({ ...draftConfig, [meta.proxyField]: proxy })}
+                    />
+
+                    <CliTimeoutField
+                      value={draftConfig.cli_timeout_secs}
+                      onChange={(secs) => setDraftConfig({ ...draftConfig, cli_timeout_secs: secs })}
                     />
 
                     <div className="form-row">
@@ -1272,7 +1344,7 @@ export default function App() {
                   }
                 >
                   <option value="active_monitor">鼠标所在显示器</option>
-                  <option value="all_monitors">全部显示器</option>
+                  <option value="all_monitors">全部显示器（每个显示器一张截图）</option>
                 </select>
               </div>
 

@@ -1,35 +1,23 @@
-use crate::agy::{configure_command, normalize_proxy_url, resolve_cli_binary};
 use crate::capture::CapturedImage;
-use crate::cli_process::{write_temp_screenshots, ProcessTree, DONE_EXIT_GRACE};
+use crate::cli_process::{
+    configure_command, format_cli_missing_error, normalize_proxy_url, resolve_cli_binary,
+    run_streaming_cli, write_temp_screenshots, CliRun, CliStream, CliTimeouts, LineAction,
+};
+use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
-use crate::llm::{build_system_prompt, ConversationTurn, DeltaKind};
+use crate::llm::{multi_shot_note, ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-
-const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const CLI_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
-const CLI_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CLAUDE_LABEL: &str = "Claude Code CLI";
 const CLAUDE_LOGIN_HINT: &str = "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY";
 const CODEX_LABEL: &str = "Codex CLI";
 const CODEX_LOGIN_HINT: &str = "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY";
-
-enum LineAction {
-    Continue,
-    /// A problem the CLI may still recover from; only reported if the run then fails.
-    Notice(String),
-    Done,
-    Error(String),
-}
 
 /// Text of one kind (answer or thinking) as it is forwarded to the UI. Agent CLIs often send
 /// several messages per run ("let me read the screenshot", then the answer); without a blank line
@@ -69,82 +57,6 @@ impl BlockStream {
     }
 }
 
-fn format_cli_missing_error(display_name: &str, configured_path: &str) -> anyhow::Error {
-    if configured_path.trim().is_empty() {
-        anyhow!("未找到本机 {display_name}（请确认已安装并在 PATH 中，或在设置中指定路径）")
-    } else {
-        anyhow!(
-            "未找到本机 {display_name}（当前路径配置：{}），请先安装或在设置中指定正确路径",
-            configured_path.trim()
-        )
-    }
-}
-
-fn build_cli_prompt(
-    cfg: &AppConfig,
-    image_paths: &[PathBuf],
-    prior_turns: &[ConversationTurn],
-    user_text: Option<&str>,
-    image_section: impl FnOnce(&[PathBuf]) -> String,
-) -> Result<String> {
-    let clean_text = user_text.map(str::trim).filter(|s| !s.is_empty());
-    if image_paths.is_empty() && prior_turns.is_empty() && clean_text.is_none() {
-        return Err(anyhow!("没有可用的题目截图或文字内容"));
-    }
-
-    let system_prompt = build_system_prompt(&cfg.language, &cfg.extra_instruction);
-    let mut sections = vec![system_prompt];
-
-    if !image_paths.is_empty() {
-        sections.push(image_section(image_paths));
-    } else {
-        sections.push(
-            "本次没有截图文件，禁止调用任何工具、禁止读取或修改任何文件或执行任何 shell 命令，请直接依据下方文字内容作答："
-                .to_string(),
-        );
-    }
-
-    if !prior_turns.is_empty() {
-        let mut history_lines = Vec::new();
-        for (idx, turn) in prior_turns.iter().enumerate() {
-            let question = turn
-                .user_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("[题目截图]");
-            history_lines.push(format!("第 {} 轮用户：{question}", idx + 1));
-            if !turn.answer.trim().is_empty() {
-                history_lines.push(format!(
-                    "第 {} 轮助手解答：\n{}",
-                    idx + 1,
-                    turn.answer.trim()
-                ));
-            }
-        }
-        sections.push(format!(
-            "【已有对话上下文】\n{}",
-            history_lines.join("\n\n")
-        ));
-    }
-
-    if let Some(text) = clean_text {
-        if !prior_turns.is_empty() {
-            sections.push(format!(
-                "【用户最新追问】\n{text}\n\n请基于以上原题（含截图与已有对话上下文）继续回答用户追问，直接输出简洁的中文 Markdown（若涉及参考代码且用户未指定其他语言，请默认使用 {}）。",
-                cfg.language
-            ));
-        } else {
-            sections.push(format!(
-                "【题目内容】\n{text}\n\n请直接按上述格式输出中文 Markdown 解答（若为编程题，请使用 {} 给出完整参考代码）。",
-                cfg.language
-            ));
-        }
-    }
-
-    Ok(sections.join("\n\n"))
-}
-
 pub fn build_claude_prompt(
     cfg: &AppConfig,
     image_paths: &[PathBuf],
@@ -152,23 +64,7 @@ pub fn build_claude_prompt(
     user_text: Option<&str>,
 ) -> Result<String> {
     build_cli_prompt(cfg, image_paths, prior_turns, user_text, |paths| {
-        let paths_list = paths
-            .iter()
-            .enumerate()
-            .map(|(i, p)| format!("{}. {}", i + 1, p.display()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let multi_note = if paths.len() > 1 {
-            format!(
-                "以下共 {} 张按顺序截取的屏幕图片属于同一道题目的连续分段，请务必全部读取后综合识别。\n",
-                paths.len()
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "{multi_note}请立刻使用 Read 工具依次读取以下全部屏幕截图文件，禁止修改任何文件或执行任何 shell 命令，读取完成后按格式输出中文 Markdown 解答：\n{paths_list}"
-        )
+        read_files_section("Read", paths)
     })
 }
 
@@ -179,16 +75,9 @@ pub fn build_codex_prompt(
     user_text: Option<&str>,
 ) -> Result<String> {
     build_cli_prompt(cfg, image_paths, prior_turns, user_text, |paths| {
-        let multi_note = if paths.len() > 1 {
-            format!(
-                "本次共附带 {} 张按顺序截取的屏幕图片，它们属于同一道题目的连续分段，请结合全部图片综合识别。\n",
-                paths.len()
-            )
-        } else {
-            String::new()
-        };
         format!(
-            "{multi_note}题目截图已随本请求通过 --image 参数直接附带，请仔细识别图片中的题目内容，禁止修改任何文件或执行任何 shell 命令，直接按格式输出中文 Markdown 解答。"
+            "{}题目截图已随本请求通过 --image 参数直接附带，请仔细识别图片中的题目内容，禁止修改任何文件或执行任何 shell 命令，直接按格式输出中文 Markdown 解答。",
+            multi_shot_note(paths.len())
         )
     })
 }
@@ -338,7 +227,7 @@ struct ClaudeStreamState {
     streamed_thinking: String,
 }
 
-impl ClaudeStreamState {
+impl CliStream for ClaudeStreamState {
     fn handle_line(
         &mut self,
         line: &str,
@@ -375,6 +264,10 @@ impl ClaudeStreamState {
             None => {}
         }
         LineAction::Continue
+    }
+
+    fn answered(&self) -> bool {
+        self.content.started()
     }
 }
 
@@ -505,12 +398,11 @@ pub fn parse_codex_stream_line(line: &str) -> Option<CodexStreamEvent> {
 struct CodexStreamState {
     emitted_snapshots: HashMap<(String, bool), String>,
     delta_accumulated: [String; 2],
-    snapshot_from_delta: HashSet<(String, bool)>,
     content: BlockStream,
     thinking: BlockStream,
 }
 
-impl CodexStreamState {
+impl CliStream for CodexStreamState {
     fn handle_line(
         &mut self,
         line: &str,
@@ -565,7 +457,6 @@ impl CodexStreamState {
                         on_delta(kind, block.push(suffix));
                     }
                     delta_buf.clear();
-                    self.snapshot_from_delta.insert(key.clone());
                     self.emitted_snapshots.insert(key, full_text);
                     return LineAction::Continue;
                 }
@@ -581,39 +472,9 @@ impl CodexStreamState {
             None => LineAction::Continue,
         }
     }
-}
 
-fn friendly_cli_error(
-    cli_label: &str,
-    login_hint: &str,
-    raw: &str,
-    exit_code: Option<i32>,
-) -> anyhow::Error {
-    let lower = raw.to_lowercase();
-    if lower.contains("unknown option") || lower.contains("unexpected argument") {
-        return anyhow!(
-            "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
-            raw.trim().chars().take(180).collect::<String>()
-        );
-    }
-    if lower.contains("not logged in")
-        || lower.contains("authentication")
-        || lower.contains("unauthorized")
-        || lower.contains("api key")
-        || lower.contains("login")
-    {
-        return anyhow!(
-            "{cli_label} 认证失败，{login_hint}（{}）",
-            raw.chars().take(180).collect::<String>()
-        );
-    }
-    if raw.trim().is_empty() {
-        anyhow!("{cli_label} 执行失败（exit {exit_code:?}）")
-    } else {
-        anyhow!(
-            "{cli_label} 执行失败（exit {exit_code:?}）: {}",
-            raw.trim().chars().take(260).collect::<String>()
-        )
+    fn answered(&self) -> bool {
+        self.content.started()
     }
 }
 
@@ -667,198 +528,6 @@ async fn check_cli_version(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_streaming_cli<F>(
-    cli_label: &str,
-    login_hint: &str,
-    mut cmd: Command,
-    bin: &Path,
-    stdin_prompt: String,
-    request_id: u64,
-    active_counter: &Arc<AtomicU64>,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    exit_timeout: Duration,
-    mut on_line: F,
-) -> Result<(bool, bool)>
-where
-    F: FnMut(&str) -> LineAction,
-{
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    ProcessTree::prepare(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
-    // Declared after `child` so that it is dropped first when the task is aborted: the tree has to
-    // be killed before its leader is reaped.
-    let mut tree = ProcessTree::attach(&child);
-
-    if let Some(mut stdin_pipe) = child.stdin.take() {
-        tokio::spawn(async move {
-            let _ = stdin_pipe.write_all(stdin_prompt.as_bytes()).await;
-            let _ = stdin_pipe.flush().await;
-            drop(stdin_pipe);
-        });
-    }
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("无法读取 {cli_label} 标准输出"))?;
-    let mut stderr = child.stderr.take();
-
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(ref mut err_pipe) = stderr {
-            let _ = err_pipe.read_to_string(&mut buf).await;
-        }
-        buf
-    });
-
-    let mut lines = BufReader::new(stdout).lines();
-    let mut got_done = false;
-    let mut last_notice: Option<String> = None;
-    let deadline = tokio::time::Instant::now() + total_timeout;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            terminate(&mut child, &mut tree).await;
-            return Err(anyhow!(
-                "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试",
-                total_timeout.as_secs()
-            ));
-        }
-
-        let wait_limit = idle_timeout.min(remaining);
-        let hit_total = remaining <= idle_timeout;
-        let next = match tokio::time::timeout(wait_limit, lines.next_line()).await {
-            Ok(res) => res.with_context(|| format!("读取 {cli_label} 输出流失败"))?,
-            Err(_) => {
-                terminate(&mut child, &mut tree).await;
-                if hit_total {
-                    return Err(anyhow!(
-                        "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试",
-                        total_timeout.as_secs()
-                    ));
-                }
-                return Err(anyhow!(
-                    "{cli_label} 长时间无响应（超过 {}s 无输出），已终止进程",
-                    idle_timeout.as_secs()
-                ));
-            }
-        };
-
-        let Some(line) = next else {
-            break;
-        };
-
-        if active_counter.load(Ordering::SeqCst) != request_id {
-            terminate(&mut child, &mut tree).await;
-            return Ok((false, true));
-        }
-
-        match on_line(&line) {
-            LineAction::Continue => {}
-            LineAction::Notice(msg) => last_notice = Some(msg),
-            LineAction::Done => {
-                // The answer is final: do not wait for EOF, which a helper process that inherited
-                // the pipe can hold back until the idle timeout turns it into an error.
-                got_done = true;
-                break;
-            }
-            LineAction::Error(err) => {
-                terminate(&mut child, &mut tree).await;
-                return Err(anyhow!("{cli_label} 执行失败：{err}"));
-            }
-        }
-    }
-
-    let exit_limit = if got_done {
-        DONE_EXIT_GRACE.min(exit_timeout)
-    } else {
-        exit_timeout
-    };
-    let status = match tokio::time::timeout(exit_limit, child.wait()).await {
-        Ok(res) => {
-            tree.release();
-            res.with_context(|| format!("等待 {cli_label} 退出失败"))?
-        }
-        Err(_) => {
-            terminate(&mut child, &mut tree).await;
-            if got_done {
-                return Ok((true, false));
-            }
-            return Err(anyhow!(
-                "{cli_label} 进程未在 {}s 内退出，已终止",
-                exit_timeout.as_secs()
-            ));
-        }
-    };
-
-    if active_counter.load(Ordering::SeqCst) != request_id {
-        return Ok((got_done, true));
-    }
-    if got_done {
-        return Ok((true, false));
-    }
-
-    if !status.success() {
-        // Bounded: a process the CLI left behind can keep stderr open indefinitely.
-        let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let detail = match last_notice {
-            Some(notice) => format!("{notice}\n{stderr_text}"),
-            None => stderr_text,
-        };
-        return Err(friendly_cli_error(
-            cli_label,
-            login_hint,
-            &detail,
-            status.code(),
-        ));
-    }
-    if let Some(notice) = last_notice {
-        return Err(anyhow!("{cli_label} 执行失败：{notice}"));
-    }
-
-    Ok((false, false))
-}
-
-async fn terminate(child: &mut Child, tree: &mut ProcessTree) {
-    tree.kill();
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-}
-
-/// A run only counts as finished when the CLI said so and an actual answer arrived.
-fn check_cli_answer(
-    cli_label: &str,
-    login_hint: &str,
-    received_answer: bool,
-    got_done: bool,
-) -> Result<()> {
-    match (received_answer, got_done) {
-        (true, true) => Ok(()),
-        (true, false) => Err(anyhow!(
-            "{cli_label} 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
-        )),
-        (false, true) => Err(anyhow!(
-            "{cli_label} 没有给出最终答案，可点「重生成」重试或更换模型"
-        )),
-        (false, false) => Err(anyhow!(
-            "{cli_label} 未返回任何内容（{login_hint}，或检查网络代理设置）"
-        )),
-    }
-}
-
 pub async fn test_claude_connection(cfg: &AppConfig) -> Result<String> {
     let bin = resolve_cli_binary(&cfg.claude_cli_path, "claude")
         .ok_or_else(|| format_cli_missing_error("Claude Code CLI", &cfg.claude_cli_path))?;
@@ -877,49 +546,17 @@ pub async fn test_codex_connection(cfg: &AppConfig) -> Result<String> {
     check_cli_version(&bin, "Codex CLI", &cfg.codex_model, &cfg.codex_proxy).await
 }
 
-pub async fn stream_solve_claude<F>(
-    cfg: &AppConfig,
-    screenshots: &[CapturedImage],
-    prior_turns: &[ConversationTurn],
-    user_text: Option<&str>,
-    request_id: u64,
-    active_counter: &Arc<AtomicU64>,
-    on_delta: F,
-) -> Result<()>
-where
-    F: FnMut(DeltaKind, String),
-{
-    stream_solve_claude_with_timeouts(
-        cfg,
-        screenshots,
-        prior_turns,
-        user_text,
-        request_id,
-        active_counter,
-        CLI_IDLE_TIMEOUT,
-        CLI_TOTAL_TIMEOUT,
-        CLI_EXIT_TIMEOUT,
-        on_delta,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn stream_solve_claude_with_timeouts<F>(
+pub async fn stream_solve_claude(
     cfg: &AppConfig,
     screenshots: &[CapturedImage],
     prior_turns: &[ConversationTurn],
     user_text: Option<&str>,
     request_id: u64,
-    active_counter: &Arc<AtomicU64>,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    exit_timeout: Duration,
-    mut on_delta: F,
-) -> Result<()>
-where
-    F: FnMut(DeltaKind, String),
-{
+    active_counter: &AtomicU64,
+    timeouts: CliTimeouts,
+    on_delta: impl FnMut(DeltaKind, String),
+) -> Result<()> {
     let bin = resolve_cli_binary(&cfg.claude_cli_path, "claude")
         .ok_or_else(|| format_cli_missing_error("Claude Code CLI", &cfg.claude_cli_path))?;
 
@@ -947,77 +584,30 @@ where
         cmd.args(["--model", model]);
     }
 
-    let mut state = ClaudeStreamState::default();
-
-    let (got_done, cancelled) = run_streaming_cli(
-        CLAUDE_LABEL,
-        CLAUDE_LOGIN_HINT,
+    let run = CliRun {
+        label: CLAUDE_LABEL,
+        login_hint: CLAUDE_LOGIN_HINT,
+        bin: &bin,
         cmd,
-        &bin,
-        prompt,
+        stdin: Some(prompt),
         request_id,
         active_counter,
-        idle_timeout,
-        total_timeout,
-        exit_timeout,
-        |line| state.handle_line(line, &mut on_delta),
-    )
-    .await?;
-
-    if cancelled {
-        return Ok(());
-    }
-    check_cli_answer(
-        CLAUDE_LABEL,
-        CLAUDE_LOGIN_HINT,
-        state.content.started(),
-        got_done,
-    )
-}
-
-pub async fn stream_solve_codex<F>(
-    cfg: &AppConfig,
-    screenshots: &[CapturedImage],
-    prior_turns: &[ConversationTurn],
-    user_text: Option<&str>,
-    request_id: u64,
-    active_counter: &Arc<AtomicU64>,
-    on_delta: F,
-) -> Result<()>
-where
-    F: FnMut(DeltaKind, String),
-{
-    stream_solve_codex_with_timeouts(
-        cfg,
-        screenshots,
-        prior_turns,
-        user_text,
-        request_id,
-        active_counter,
-        CLI_IDLE_TIMEOUT,
-        CLI_TOTAL_TIMEOUT,
-        CLI_EXIT_TIMEOUT,
-        on_delta,
-    )
-    .await
+        timeouts,
+    };
+    run_streaming_cli(run, ClaudeStreamState::default(), on_delta).await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn stream_solve_codex_with_timeouts<F>(
+pub async fn stream_solve_codex(
     cfg: &AppConfig,
     screenshots: &[CapturedImage],
     prior_turns: &[ConversationTurn],
     user_text: Option<&str>,
     request_id: u64,
-    active_counter: &Arc<AtomicU64>,
-    idle_timeout: Duration,
-    total_timeout: Duration,
-    exit_timeout: Duration,
-    mut on_delta: F,
-) -> Result<()>
-where
-    F: FnMut(DeltaKind, String),
-{
+    active_counter: &AtomicU64,
+    timeouts: CliTimeouts,
+    on_delta: impl FnMut(DeltaKind, String),
+) -> Result<()> {
     let bin = resolve_cli_binary(&cfg.codex_cli_path, "codex")
         .ok_or_else(|| format_cli_missing_error("Codex CLI", &cfg.codex_cli_path))?;
 
@@ -1048,32 +638,17 @@ where
     // without the `--` it would swallow the `-` as one more image path.
     cmd.args(["--", "-"]);
 
-    let mut state = CodexStreamState::default();
-
-    let (got_done, cancelled) = run_streaming_cli(
-        CODEX_LABEL,
-        CODEX_LOGIN_HINT,
+    let run = CliRun {
+        label: CODEX_LABEL,
+        login_hint: CODEX_LOGIN_HINT,
+        bin: &bin,
         cmd,
-        &bin,
-        prompt,
+        stdin: Some(prompt),
         request_id,
         active_counter,
-        idle_timeout,
-        total_timeout,
-        exit_timeout,
-        |line| state.handle_line(line, &mut on_delta),
-    )
-    .await?;
-
-    if cancelled {
-        return Ok(());
-    }
-    check_cli_answer(
-        CODEX_LABEL,
-        CODEX_LOGIN_HINT,
-        state.content.started(),
-        got_done,
-    )
+        timeouts,
+    };
+    run_streaming_cli(run, CodexStreamState::default(), on_delta).await
 }
 
 #[cfg(test)]
@@ -1238,17 +813,6 @@ mod tests {
     }
 
     #[test]
-    fn outdated_cli_gets_an_upgrade_hint() {
-        for raw in [
-            "error: unknown option '--tools'",
-            "error: unexpected argument '--ephemeral' found",
-        ] {
-            let msg = friendly_cli_error("X", "请登录", raw, Some(1)).to_string();
-            assert!(msg.contains("版本过旧"), "{msg}");
-        }
-    }
-
-    #[test]
     fn codex_stream_state_deduplicates_updated_and_completed_items() {
         let mut state = CodexStreamState::default();
         let mut out = Vec::new();
@@ -1309,47 +873,7 @@ mod tests {
     mod mock_cli_tests {
         use super::*;
 
-        struct ScriptDir(PathBuf);
-        impl Drop for ScriptDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        fn make_mock_script(name: &str, body: &str) -> (ScriptDir, PathBuf) {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir().join(format!(
-                "ssolver_mock_cli_{}_{}_{}",
-                name,
-                std::process::id(),
-                nanos
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let source = dir.join("source.txt");
-            std::fs::write(&source, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-            // Let another process write the executable: a write handle opened here can leak into a
-            // child that a parallel test forks, and running the script then fails with ETXTBSY.
-            let script = dir.join("mock_cli.sh");
-            let installed = std::process::Command::new("install")
-                .args(["-m", "755"])
-                .args([&source, &script])
-                .status()
-                .unwrap();
-            assert!(installed.success());
-            (ScriptDir(dir), script)
-        }
-
-        fn sample_shots() -> Vec<CapturedImage> {
-            vec![CapturedImage {
-                data_url: "data:image/jpeg;base64,SGVsbG8=".to_string(),
-                width: 100,
-                height: 100,
-                monitor_label: "Test".to_string(),
-            }]
-        }
+        use crate::cli_process::mock::{make_mock_script, sample_shots, timeouts};
 
         #[tokio::test]
         async fn stream_solve_claude_handles_partial_deltas() {
@@ -1364,19 +888,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"结论"}'"
                 claude_cli_path: script.to_string_lossy().to_string(),
                 ..AppConfig::default()
             };
-            let counter = Arc::new(AtomicU64::new(1));
+            let counter = AtomicU64::new(1);
             let mut content = String::new();
             let mut thinking = String::new();
-            stream_solve_claude_with_timeouts(
+            stream_solve_claude(
                 &cfg,
                 &sample_shots(),
                 &[],
                 None,
                 1,
                 &counter,
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-                Duration::from_secs(2),
+                timeouts(Duration::from_secs(5)),
                 |kind, delta| match kind {
                     DeltaKind::Content => content.push_str(&delta),
                     DeltaKind::Reasoning => thinking.push_str(&delta),
@@ -1401,19 +923,17 @@ echo '{"type":"turn.completed"}'"#,
                 codex_cli_path: script.to_string_lossy().to_string(),
                 ..AppConfig::default()
             };
-            let counter = Arc::new(AtomicU64::new(1));
+            let counter = AtomicU64::new(1);
             let mut content = String::new();
             let mut thinking = String::new();
-            stream_solve_codex_with_timeouts(
+            stream_solve_codex(
                 &cfg,
                 &[],
                 &[],
                 Some("测试"),
                 1,
                 &counter,
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-                Duration::from_secs(2),
+                timeouts(Duration::from_secs(5)),
                 |kind, delta| match kind {
                     DeltaKind::Content => content.push_str(&delta),
                     DeltaKind::Reasoning => thinking.push_str(&delta),
@@ -1435,18 +955,16 @@ echo '{"type":"turn.completed"}'"#,
                 claude_cli_path: script.to_string_lossy().to_string(),
                 ..AppConfig::default()
             };
-            let counter = Arc::new(AtomicU64::new(1));
+            let counter = AtomicU64::new(1);
             let mut content = String::new();
-            let res = stream_solve_claude_with_timeouts(
+            let res = stream_solve_claude(
                 &cfg,
                 &sample_shots(),
                 &[],
                 None,
                 1,
                 &counter,
-                idle,
-                Duration::from_secs(20),
-                Duration::from_secs(5),
+                timeouts(idle),
                 |kind, delta| {
                     if kind == DeltaKind::Content {
                         content.push_str(&delta);
@@ -1463,18 +981,16 @@ echo '{"type":"turn.completed"}'"#,
                 codex_cli_path: script.to_string_lossy().to_string(),
                 ..AppConfig::default()
             };
-            let counter = Arc::new(AtomicU64::new(1));
+            let counter = AtomicU64::new(1);
             let mut content = String::new();
-            let res = stream_solve_codex_with_timeouts(
+            let res = stream_solve_codex(
                 &cfg,
                 &sample_shots(),
                 &[],
                 None,
                 1,
                 &counter,
-                Duration::from_secs(5),
-                Duration::from_secs(20),
-                Duration::from_secs(5),
+                timeouts(Duration::from_secs(5)),
                 |kind, delta| {
                     if kind == DeltaKind::Content {
                         content.push_str(&delta);
@@ -1596,9 +1112,20 @@ wait"#,
                 claude_cli_path: script.to_string_lossy().to_string(),
                 ..AppConfig::default()
             };
-            let counter = Arc::new(AtomicU64::new(1));
+            let counter = AtomicU64::new(1);
             let task = tokio::spawn(async move {
-                stream_solve_claude(&cfg, &sample_shots(), &[], None, 1, &counter, |_, _| {}).await
+                let limits = timeouts(Duration::from_secs(10));
+                stream_solve_claude(
+                    &cfg,
+                    &sample_shots(),
+                    &[],
+                    None,
+                    1,
+                    &counter,
+                    limits,
+                    |_, _| {},
+                )
+                .await
             });
 
             let mut pid = None;

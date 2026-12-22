@@ -1,5 +1,5 @@
-use crate::agy::normalize_proxy_url;
 use crate::capture::CapturedImage;
+use crate::cli_process::normalize_proxy_url;
 use crate::config::AppConfig;
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
@@ -320,17 +320,23 @@ fn finish_reason_note(reason: &str) -> Option<&'static str> {
     }
 }
 
+/// What several screenshots have to do with each other; empty for a single one.
+pub(crate) fn multi_shot_note(count: usize) -> String {
+    if count <= 1 {
+        return String::new();
+    }
+    format!(
+        "以下共 {count} 张按顺序排列的屏幕图片属于同一道题目：可能是滚动后截取的连续分段，也可能是同一时刻的多个显示器（与题目无关的画面请忽略）。请务必全部查看后综合识别。\n"
+    )
+}
+
 fn screenshot_intro(language: &str, count: usize, extra_text: Option<&str>) -> String {
     // Must not presuppose a programming problem: the system prompt has a separate format for
     // multiple-choice / fill-in questions, and "write code" here would contradict it.
     let task = format!(
         "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {language} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。"
     );
-    let mut intro = if count <= 1 {
-        task
-    } else {
-        format!("以下 {count} 张按顺序截取的屏幕图片是同一道题目的不同部分，请综合识别。{task}")
-    };
+    let mut intro = multi_shot_note(count) + &task;
     if let Some(extra) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
         intro.push_str("\n\n用户输入的文字（本题的题目内容或补充要求）：\n");
         intro.push_str(extra);
@@ -923,12 +929,7 @@ mod tests {
     }
 
     async fn solve_with(cfg: &AppConfig) -> (Result<()>, String) {
-        let shots = vec![CapturedImage {
-            data_url: "data:image/jpeg;base64,AA==".into(),
-            width: 1,
-            height: 1,
-            monitor_label: "test".into(),
-        }];
+        let shots = vec![CapturedImage::for_test("test")];
         let counter = Arc::new(AtomicU64::new(7));
         let mut out = String::new();
         let res = stream_solve(cfg, &shots, &[], None, 7, &counter, |kind, t| {
@@ -1102,12 +1103,7 @@ mod tests {
 
     #[test]
     fn build_messages_sends_typed_question_together_with_its_screenshots() {
-        let shots = vec![CapturedImage {
-            data_url: "data:image/jpeg;base64,AA==".into(),
-            width: 100,
-            height: 100,
-            monitor_label: "m1".into(),
-        }];
+        let shots = vec![CapturedImage::for_test("m1")];
         let msgs = build_messages(&AppConfig::default(), &shots, &[], Some("两数之和")).unwrap();
         assert_eq!(msgs.len(), 2);
         assert!(msgs[1]["content"][0]["text"]
@@ -1120,12 +1116,7 @@ mod tests {
     #[test]
     fn build_messages_builds_multiturn_followup_with_screenshots() {
         let cfg = AppConfig::default();
-        let shots = vec![CapturedImage {
-            data_url: "data:image/jpeg;base64,AA==".into(),
-            width: 100,
-            height: 100,
-            monitor_label: "m1".into(),
-        }];
+        let shots = vec![CapturedImage::for_test("m1")];
         let history = vec![ConversationTurn {
             user_text: None,
             answer: "先用哈希表做。".into(),
