@@ -1,6 +1,6 @@
 [package]
 name = "ssolver"
-version = "0.1.6"
+version = "0.1.7"
 description = "Cross-platform floating overlay that captures the screen and solves programming problems with OpenAI-compatible Vision LLMs"
 authors = ["fengfansjtu"]
 edition = "2021"
