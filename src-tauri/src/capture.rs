@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use crate::cli_process::PrivateTempDir;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -245,7 +247,8 @@ fn detect_wayland_focused_output() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn capture_linux_wayland_cli(capture_mode: &str) -> Result<(DynamicImage, String)> {
-    let tmp_path = unique_temp_png_path("wayland");
+    let tmp_dir = PrivateTempDir::create("wayland")?;
+    let tmp_path = temp_png_path(&tmp_dir);
     let mut candidates: Vec<(&str, Vec<String>)> = Vec::new();
 
     if capture_mode != "all_monitors" {
@@ -284,7 +287,8 @@ fn capture_linux_wayland_cli(capture_mode: &str) -> Result<(DynamicImage, String
 
 #[cfg(target_os = "linux")]
 fn capture_linux_cli_fallback() -> Result<(DynamicImage, String)> {
-    let tmp_path = unique_temp_png_path("x11_fallback");
+    let tmp_dir = PrivateTempDir::create("x11_fallback")?;
+    let tmp_path = temp_png_path(&tmp_dir);
     let candidates: [(&str, Vec<String>); 3] = [
         (
             "import",
@@ -298,16 +302,8 @@ fn capture_linux_cli_fallback() -> Result<(DynamicImage, String)> {
 }
 
 #[cfg(target_os = "linux")]
-fn unique_temp_png_path(tag: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    std::env::temp_dir()
-        .join(format!("ssolver_{tag}_{pid}_{nanos}.png"))
-        .to_string_lossy()
-        .to_string()
+fn temp_png_path(dir: &PrivateTempDir) -> String {
+    dir.path().join("screen.png").to_string_lossy().to_string()
 }
 
 #[cfg(target_os = "linux")]

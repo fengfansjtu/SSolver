@@ -34,9 +34,12 @@ anyhow = "1"
 x11rb = { version = "0.13", features = ["randr"] }
 gtk = "0.19"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 xcap = "0.8"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

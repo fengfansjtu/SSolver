@@ -1,5 +1,6 @@
-use crate::agy::{configure_command, decode_data_url, normalize_proxy_url, resolve_cli_binary};
+use crate::agy::{configure_command, normalize_proxy_url, resolve_cli_binary};
 use crate::capture::CapturedImage;
+use crate::cli_process::{write_temp_screenshots, ProcessTree, DONE_EXIT_GRACE};
 use crate::config::AppConfig;
 use crate::llm::{build_system_prompt, ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
@@ -11,24 +12,61 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CLI_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 const CLI_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+const CLAUDE_LABEL: &str = "Claude Code CLI";
+const CLAUDE_LOGIN_HINT: &str = "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY";
+const CODEX_LABEL: &str = "Codex CLI";
+const CODEX_LOGIN_HINT: &str = "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY";
 
 enum LineAction {
     Continue,
+    /// A problem the CLI may still recover from; only reported if the run then fails.
+    Notice(String),
     Done,
     Error(String),
+}
+
+/// Text of one kind (answer or thinking) as it is forwarded to the UI. Agent CLIs often send
+/// several messages per run ("let me read the screenshot", then the answer); without a blank line
+/// between them the second one's leading `## ` would no longer start a line.
+#[derive(Default)]
+struct BlockStream {
+    /// Newlines at the end of the forwarded text; None while nothing was forwarded.
+    trailing_newlines: Option<usize>,
+    at_boundary: bool,
+}
+
+impl BlockStream {
+    fn started(&self) -> bool {
+        self.trailing_newlines.is_some()
+    }
+
+    /// The next text belongs to a new message.
+    fn start_block(&mut self) {
+        self.at_boundary = self.started();
+    }
+
+    /// Returns `text` with the separator it needs in front.
+    fn push(&mut self, text: &str) -> String {
+        let before = self.trailing_newlines.unwrap_or(0);
+        let mut out = String::new();
+        if std::mem::take(&mut self.at_boundary) {
+            out.push_str(&"\n".repeat(2usize.saturating_sub(before)));
+        }
+        out.push_str(text);
+        let trailing = out.len() - out.trim_end_matches('\n').len();
+        self.trailing_newlines = Some(if trailing == out.len() {
+            before + trailing
+        } else {
+            trailing
+        });
+        out
+    }
 }
 
 fn format_cli_missing_error(display_name: &str, configured_path: &str) -> anyhow::Error {
@@ -40,29 +78,6 @@ fn format_cli_missing_error(display_name: &str, configured_path: &str) -> anyhow
             configured_path.trim()
         )
     }
-}
-
-fn prepare_temp_screenshots(
-    prefix: &str,
-    request_id: u64,
-    screenshots: &[CapturedImage],
-) -> Result<(TempDirGuard, PathBuf, Vec<PathBuf>)> {
-    let tmp_dir =
-        std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), request_id));
-    std::fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("创建临时截图目录失败: {}", tmp_dir.display()))?;
-    let guard = TempDirGuard(tmp_dir.clone());
-
-    let mut image_paths = Vec::with_capacity(screenshots.len());
-    for (idx, shot) in screenshots.iter().enumerate() {
-        let bytes = decode_data_url(&shot.data_url)?;
-        let img_path = tmp_dir.join(format!("screen_{}.jpg", idx + 1));
-        std::fs::write(&img_path, &bytes)
-            .with_context(|| format!("写入临时截图失败: {}", img_path.display()))?;
-        image_paths.push(img_path);
-    }
-
-    Ok((guard, tmp_dir, image_paths))
 }
 
 fn build_cli_prompt(
@@ -182,8 +197,16 @@ pub fn build_codex_prompt(
 pub enum ClaudeStreamEvent {
     ContentDelta(String),
     ThinkingDelta(String),
-    AssistantFallback { content: String, thinking: String },
-    Result { fallback: Option<String> },
+    /// The model starts a tool call: text after it is a new message.
+    ToolUseStart,
+    ThinkingStart,
+    AssistantFallback {
+        content: String,
+        thinking: String,
+    },
+    Result {
+        fallback: Option<String>,
+    },
     Error(String),
 }
 
@@ -230,8 +253,17 @@ pub fn parse_claude_stream_line(line: &str) -> Option<ClaudeStreamEvent> {
     match event_type {
         "stream_event" => {
             let ev = v.get("event")?;
-            if ev.get("type").and_then(|t| t.as_str()) != Some("content_block_delta") {
-                return None;
+            match ev.get("type").and_then(|t| t.as_str())? {
+                "content_block_delta" => {}
+                "content_block_start" => {
+                    let block_type = ev.get("content_block")?.get("type")?.as_str()?;
+                    return match block_type {
+                        "tool_use" | "server_tool_use" => Some(ClaudeStreamEvent::ToolUseStart),
+                        "thinking" => Some(ClaudeStreamEvent::ThinkingStart),
+                        _ => None,
+                    };
+                }
+                _ => return None,
             }
             let delta = ev.get("delta")?;
             match delta.get("type").and_then(|t| t.as_str())? {
@@ -277,7 +309,9 @@ pub fn parse_claude_stream_line(line: &str) -> Option<ClaudeStreamEvent> {
         }
         "result" => {
             let is_error = v.get("is_error").and_then(|b| b.as_bool()) == Some(true)
-                || v.get("subtype").and_then(|s| s.as_str()) == Some("error");
+                || v.get("subtype")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.starts_with("error"));
             if is_error {
                 Some(ClaudeStreamEvent::Error(extract_claude_error_message(&v)))
             } else {
@@ -295,6 +329,65 @@ pub fn parse_claude_stream_line(line: &str) -> Option<ClaudeStreamEvent> {
     }
 }
 
+#[derive(Default)]
+struct ClaudeStreamState {
+    content: BlockStream,
+    thinking: BlockStream,
+    /// Deltas received since the last `assistant` event, which repeats them in full.
+    streamed_content: String,
+    streamed_thinking: String,
+}
+
+impl ClaudeStreamState {
+    fn handle_line(
+        &mut self,
+        line: &str,
+        on_delta: &mut impl FnMut(DeltaKind, String),
+    ) -> LineAction {
+        match parse_claude_stream_line(line) {
+            Some(ClaudeStreamEvent::ContentDelta(delta)) => {
+                self.streamed_content.push_str(&delta);
+                on_delta(DeltaKind::Content, self.content.push(&delta));
+            }
+            Some(ClaudeStreamEvent::ThinkingDelta(delta)) => {
+                self.streamed_thinking.push_str(&delta);
+                on_delta(DeltaKind::Reasoning, self.thinking.push(&delta));
+            }
+            Some(ClaudeStreamEvent::ToolUseStart) => self.content.start_block(),
+            Some(ClaudeStreamEvent::ThinkingStart) => self.thinking.start_block(),
+            Some(ClaudeStreamEvent::AssistantFallback { content, thinking }) => {
+                let streamed = std::mem::take(&mut self.streamed_thinking);
+                if let Some(rest) = unstreamed_part(&mut self.thinking, &streamed, &thinking) {
+                    on_delta(DeltaKind::Reasoning, rest);
+                }
+                let streamed = std::mem::take(&mut self.streamed_content);
+                if let Some(rest) = unstreamed_part(&mut self.content, &streamed, &content) {
+                    on_delta(DeltaKind::Content, rest);
+                }
+            }
+            Some(ClaudeStreamEvent::Result { fallback }) => {
+                if let Some(text) = fallback.filter(|_| !self.content.started()) {
+                    on_delta(DeltaKind::Content, self.content.push(&text));
+                }
+                return LineAction::Done;
+            }
+            Some(ClaudeStreamEvent::Error(err)) => return LineAction::Error(err),
+            None => {}
+        }
+        LineAction::Continue
+    }
+}
+
+/// What a complete message adds to the deltas already forwarded for it: all of it when none were
+/// (the CLI fell back to a non-streaming request), otherwise only a missing tail.
+fn unstreamed_part(block: &mut BlockStream, streamed: &str, full: &str) -> Option<String> {
+    let rest = full.strip_prefix(streamed).filter(|r| !r.is_empty())?;
+    if streamed.is_empty() {
+        block.start_block();
+    }
+    Some(block.push(rest))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexStreamEvent {
     TextDelta {
@@ -307,6 +400,9 @@ pub enum CodexStreamEvent {
         full_text: String,
     },
     TurnCompleted,
+    /// Codex also reports each automatic reconnect ("Reconnecting... 1/4") as an `error` event and
+    /// then carries on; only `turn.failed` means the turn is lost.
+    Notice(String),
     Error(String),
 }
 
@@ -346,7 +442,7 @@ pub fn parse_codex_stream_line(line: &str) -> Option<CodexStreamEvent> {
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("codex CLI 返回未知错误");
-            Some(CodexStreamEvent::Error(msg.trim().to_string()))
+            Some(CodexStreamEvent::Notice(msg.trim().to_string()))
         }
         "turn.failed" => {
             let msg = v
@@ -410,7 +506,8 @@ struct CodexStreamState {
     emitted_snapshots: HashMap<(String, bool), String>,
     delta_accumulated: [String; 2],
     snapshot_from_delta: HashSet<(String, bool)>,
-    received_any: bool,
+    content: BlockStream,
+    thinking: BlockStream,
 }
 
 impl CodexStreamState {
@@ -421,14 +518,17 @@ impl CodexStreamState {
     ) -> LineAction {
         match parse_codex_stream_line(line) {
             Some(CodexStreamEvent::TextDelta { is_reasoning, text }) => {
-                self.received_any = true;
-                self.delta_accumulated[usize::from(is_reasoning)].push_str(&text);
-                let kind = if is_reasoning {
-                    DeltaKind::Reasoning
+                let (kind, block) = if is_reasoning {
+                    (DeltaKind::Reasoning, &mut self.thinking)
                 } else {
-                    DeltaKind::Content
+                    (DeltaKind::Content, &mut self.content)
                 };
-                on_delta(kind, text);
+                let delta_buf = &mut self.delta_accumulated[usize::from(is_reasoning)];
+                if delta_buf.is_empty() {
+                    block.start_block();
+                }
+                delta_buf.push_str(&text);
+                on_delta(kind, block.push(&text));
                 LineAction::Continue
             }
             Some(CodexStreamEvent::ItemSnapshot {
@@ -437,22 +537,20 @@ impl CodexStreamState {
                 full_text,
             }) => {
                 let key = (item_id, is_reasoning);
-                let kind = if is_reasoning {
-                    DeltaKind::Reasoning
+                let (kind, block) = if is_reasoning {
+                    (DeltaKind::Reasoning, &mut self.thinking)
                 } else {
-                    DeltaKind::Content
+                    (DeltaKind::Content, &mut self.content)
                 };
 
                 if let Some(prev) = self.emitted_snapshots.get(&key) {
                     if let Some(suffix) = full_text.strip_prefix(prev.as_str()) {
                         if !suffix.is_empty() {
-                            self.received_any = true;
-                            on_delta(kind, suffix.to_string());
+                            on_delta(kind, block.push(suffix));
                         }
-                    } else if full_text != *prev {
-                        let sep = if prev.ends_with('\n') { "\n" } else { "\n\n" };
-                        self.received_any = true;
-                        on_delta(kind, format!("{sep}{full_text}"));
+                    } else {
+                        block.start_block();
+                        on_delta(kind, block.push(&full_text));
                     }
                     self.emitted_snapshots.insert(key, full_text);
                     return LineAction::Continue;
@@ -464,8 +562,7 @@ impl CodexStreamState {
                 if !delta_buf.is_empty() && full_text.starts_with(delta_buf.as_str()) {
                     let suffix = &full_text[delta_buf.len()..];
                     if !suffix.is_empty() {
-                        self.received_any = true;
-                        on_delta(kind, suffix.to_string());
+                        on_delta(kind, block.push(suffix));
                     }
                     delta_buf.clear();
                     self.snapshot_from_delta.insert(key.clone());
@@ -473,12 +570,13 @@ impl CodexStreamState {
                     return LineAction::Continue;
                 }
 
-                self.received_any = true;
-                on_delta(kind, full_text.clone());
+                block.start_block();
+                on_delta(kind, block.push(&full_text));
                 self.emitted_snapshots.insert(key, full_text);
                 LineAction::Continue
             }
             Some(CodexStreamEvent::TurnCompleted) => LineAction::Done,
+            Some(CodexStreamEvent::Notice(msg)) => LineAction::Notice(msg),
             Some(CodexStreamEvent::Error(err)) => LineAction::Error(err),
             None => LineAction::Continue,
         }
@@ -492,6 +590,12 @@ fn friendly_cli_error(
     exit_code: Option<i32>,
 ) -> anyhow::Error {
     let lower = raw.to_lowercase();
+    if lower.contains("unknown option") || lower.contains("unexpected argument") {
+        return anyhow!(
+            "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
+            raw.trim().chars().take(180).collect::<String>()
+        );
+    }
     if lower.contains("not logged in")
         || lower.contains("authentication")
         || lower.contains("unauthorized")
@@ -584,10 +688,14 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    ProcessTree::prepare(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
+    // Declared after `child` so that it is dropped first when the task is aborted: the tree has to
+    // be killed before its leader is reaped.
+    let mut tree = ProcessTree::attach(&child);
 
     if let Some(mut stdin_pipe) = child.stdin.take() {
         tokio::spawn(async move {
@@ -613,13 +721,13 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let mut got_done = false;
+    let mut last_notice: Option<String> = None;
     let deadline = tokio::time::Instant::now() + total_timeout;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            terminate(&mut child, &mut tree).await;
             return Err(anyhow!(
                 "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试",
                 total_timeout.as_secs()
@@ -631,8 +739,7 @@ where
         let next = match tokio::time::timeout(wait_limit, lines.next_line()).await {
             Ok(res) => res.with_context(|| format!("读取 {cli_label} 输出流失败"))?,
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                terminate(&mut child, &mut tree).await;
                 if hit_total {
                     return Err(anyhow!(
                         "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试",
@@ -651,29 +758,41 @@ where
         };
 
         if active_counter.load(Ordering::SeqCst) != request_id {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            terminate(&mut child, &mut tree).await;
             return Ok((false, true));
         }
 
         match on_line(&line) {
             LineAction::Continue => {}
+            LineAction::Notice(msg) => last_notice = Some(msg),
             LineAction::Done => {
+                // The answer is final: do not wait for EOF, which a helper process that inherited
+                // the pipe can hold back until the idle timeout turns it into an error.
                 got_done = true;
+                break;
             }
             LineAction::Error(err) => {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                terminate(&mut child, &mut tree).await;
                 return Err(anyhow!("{cli_label} 执行失败：{err}"));
             }
         }
     }
 
-    let status = match tokio::time::timeout(exit_timeout, child.wait()).await {
-        Ok(res) => res.with_context(|| format!("等待 {cli_label} 退出失败"))?,
+    let exit_limit = if got_done {
+        DONE_EXIT_GRACE.min(exit_timeout)
+    } else {
+        exit_timeout
+    };
+    let status = match tokio::time::timeout(exit_limit, child.wait()).await {
+        Ok(res) => {
+            tree.release();
+            res.with_context(|| format!("等待 {cli_label} 退出失败"))?
+        }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            terminate(&mut child, &mut tree).await;
+            if got_done {
+                return Ok((true, false));
+            }
             return Err(anyhow!(
                 "{cli_label} 进程未在 {}s 内退出，已终止",
                 exit_timeout.as_secs()
@@ -681,22 +800,63 @@ where
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
-
     if active_counter.load(Ordering::SeqCst) != request_id {
         return Ok((got_done, true));
     }
+    if got_done {
+        return Ok((true, false));
+    }
 
     if !status.success() {
+        // Bounded: a process the CLI left behind can keep stderr open indefinitely.
+        let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let detail = match last_notice {
+            Some(notice) => format!("{notice}\n{stderr_text}"),
+            None => stderr_text,
+        };
         return Err(friendly_cli_error(
             cli_label,
             login_hint,
-            &stderr_text,
+            &detail,
             status.code(),
         ));
     }
+    if let Some(notice) = last_notice {
+        return Err(anyhow!("{cli_label} 执行失败：{notice}"));
+    }
 
-    Ok((got_done, false))
+    Ok((false, false))
+}
+
+async fn terminate(child: &mut Child, tree: &mut ProcessTree) {
+    tree.kill();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+/// A run only counts as finished when the CLI said so and an actual answer arrived.
+fn check_cli_answer(
+    cli_label: &str,
+    login_hint: &str,
+    received_answer: bool,
+    got_done: bool,
+) -> Result<()> {
+    match (received_answer, got_done) {
+        (true, true) => Ok(()),
+        (true, false) => Err(anyhow!(
+            "{cli_label} 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
+        )),
+        (false, true) => Err(anyhow!(
+            "{cli_label} 没有给出最终答案，可点「重生成」重试或更换模型"
+        )),
+        (false, false) => Err(anyhow!(
+            "{cli_label} 未返回任何内容（{login_hint}，或检查网络代理设置）"
+        )),
+    }
 }
 
 pub async fn test_claude_connection(cfg: &AppConfig) -> Result<String> {
@@ -763,35 +923,35 @@ where
     let bin = resolve_cli_binary(&cfg.claude_cli_path, "claude")
         .ok_or_else(|| format_cli_missing_error("Claude Code CLI", &cfg.claude_cli_path))?;
 
-    let (_guard, tmp_dir, image_paths) =
-        prepare_temp_screenshots("ssolver_claude", request_id, screenshots)?;
+    let (tmp_dir, image_paths) = write_temp_screenshots("claude", screenshots)?;
     let prompt = build_claude_prompt(cfg, &image_paths, prior_turns, user_text)?;
 
     let mut cmd = configure_command(&bin, &cfg.claude_proxy);
-    cmd.current_dir(&tmp_dir).args([
+    cmd.current_dir(tmp_dir.path()).args([
         "-p",
         "--output-format",
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        // Screenshots are untrusted input, so no tool that could act on instructions in them:
+        // `Read` alone, and without `--allowedTools` it only reaches the working directory.
+        "--tools",
+        if image_paths.is_empty() { "" } else { "Read" },
+        "--strict-mcp-config",
+        // Session transcripts would keep a copy of every screenshot.
+        "--no-session-persistence",
     ]);
-
-    if !image_paths.is_empty() {
-        let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
-        cmd.args(["--allowedTools", "Read", "--add-dir", &tmp_dir_str]);
-    }
 
     let model = cfg.claude_model.trim();
     if !model.is_empty() {
         cmd.args(["--model", model]);
     }
 
-    let mut received_content = false;
-    let mut received_thinking = false;
+    let mut state = ClaudeStreamState::default();
 
     let (got_done, cancelled) = run_streaming_cli(
-        "Claude Code CLI",
-        "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY",
+        CLAUDE_LABEL,
+        CLAUDE_LOGIN_HINT,
         cmd,
         &bin,
         prompt,
@@ -800,56 +960,19 @@ where
         idle_timeout,
         total_timeout,
         exit_timeout,
-        |line| match parse_claude_stream_line(line) {
-            Some(ClaudeStreamEvent::ContentDelta(delta)) => {
-                received_content = true;
-                on_delta(DeltaKind::Content, delta);
-                LineAction::Continue
-            }
-            Some(ClaudeStreamEvent::ThinkingDelta(delta)) => {
-                received_thinking = true;
-                on_delta(DeltaKind::Reasoning, delta);
-                LineAction::Continue
-            }
-            Some(ClaudeStreamEvent::AssistantFallback { content, thinking }) => {
-                if !received_thinking && !thinking.is_empty() {
-                    received_thinking = true;
-                    on_delta(DeltaKind::Reasoning, thinking);
-                }
-                if !received_content && !content.is_empty() {
-                    received_content = true;
-                    on_delta(DeltaKind::Content, content);
-                }
-                LineAction::Continue
-            }
-            Some(ClaudeStreamEvent::Result { fallback }) => {
-                if !received_content {
-                    if let Some(text) = fallback {
-                        if !text.is_empty() {
-                            received_content = true;
-                            on_delta(DeltaKind::Content, text);
-                        }
-                    }
-                }
-                LineAction::Done
-            }
-            Some(ClaudeStreamEvent::Error(err)) => LineAction::Error(err),
-            None => LineAction::Continue,
-        },
+        |line| state.handle_line(line, &mut on_delta),
     )
     .await?;
 
     if cancelled {
         return Ok(());
     }
-
-    if !received_content && !got_done {
-        return Err(anyhow!(
-            "Claude Code CLI 未返回任何内容（请确认已在终端完成 `claude` 登录或检查网络代理设置）"
-        ));
-    }
-
-    Ok(())
+    check_cli_answer(
+        CLAUDE_LABEL,
+        CLAUDE_LOGIN_HINT,
+        state.content.started(),
+        got_done,
+    )
 }
 
 pub async fn stream_solve_codex<F>(
@@ -898,17 +1021,18 @@ where
     let bin = resolve_cli_binary(&cfg.codex_cli_path, "codex")
         .ok_or_else(|| format_cli_missing_error("Codex CLI", &cfg.codex_cli_path))?;
 
-    let (_guard, tmp_dir, image_paths) =
-        prepare_temp_screenshots("ssolver_codex", request_id, screenshots)?;
+    let (tmp_dir, image_paths) = write_temp_screenshots("codex", screenshots)?;
     let prompt = build_codex_prompt(cfg, &image_paths, prior_turns, user_text)?;
 
     let mut cmd = configure_command(&bin, &cfg.codex_proxy);
-    cmd.current_dir(&tmp_dir).args([
+    cmd.current_dir(tmp_dir.path()).args([
         "exec",
         "--json",
         "--skip-git-repo-check",
         "--sandbox",
         "read-only",
+        // Session files would keep a copy of every screenshot.
+        "--ephemeral",
     ]);
 
     let model = cfg.codex_model.trim();
@@ -920,14 +1044,15 @@ where
         cmd.arg("--image").arg(img_path);
     }
 
-    // Trailing `-` instructs `codex exec` to read the prompt from stdin.
-    cmd.arg("-");
+    // `-` makes `codex exec` read the prompt from stdin. `--image` takes any number of values, so
+    // without the `--` it would swallow the `-` as one more image path.
+    cmd.args(["--", "-"]);
 
     let mut state = CodexStreamState::default();
 
     let (got_done, cancelled) = run_streaming_cli(
-        "Codex CLI",
-        "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY",
+        CODEX_LABEL,
+        CODEX_LOGIN_HINT,
         cmd,
         &bin,
         prompt,
@@ -943,14 +1068,12 @@ where
     if cancelled {
         return Ok(());
     }
-
-    if !state.received_any && !got_done {
-        return Err(anyhow!(
-            "Codex CLI 未返回任何内容（请确认已在终端完成 `codex login` 认证或检查网络代理设置）"
-        ));
-    }
-
-    Ok(())
+    check_cli_answer(
+        CODEX_LABEL,
+        CODEX_LOGIN_HINT,
+        state.content.started(),
+        got_done,
+    )
 }
 
 #[cfg(test)]
@@ -1045,6 +1168,86 @@ mod tests {
         );
     }
 
+    fn collect_claude(lines: &[&str]) -> (String, String) {
+        let mut state = ClaudeStreamState::default();
+        let (mut content, mut thinking) = (String::new(), String::new());
+        for line in lines {
+            state.handle_line(line, &mut |kind, text| match kind {
+                DeltaKind::Content => content.push_str(&text),
+                DeltaKind::Reasoning => thinking.push_str(&text),
+            });
+        }
+        (content, thinking)
+    }
+
+    const CLAUDE_TOOL_START: &str = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}}"#;
+
+    #[test]
+    fn claude_answer_after_a_tool_call_starts_on_its_own_line() {
+        let (content, _) = collect_claude(&[
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"我先读取截图。"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"我先读取截图。"}]}}"#,
+            CLAUDE_TOOL_START,
+            r###"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"## 1. "}}}"###,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"答案"}}}"#,
+            r###"{"type":"assistant","message":{"content":[{"type":"text","text":"## 1. 答案"}]}}"###,
+            r###"{"type":"result","subtype":"success","is_error":false,"result":"## 1. 答案"}"###,
+        ]);
+        assert_eq!(content, "我先读取截图。\n\n## 1. 答案");
+    }
+
+    #[test]
+    fn claude_message_without_deltas_is_still_forwarded() {
+        // The CLI retries a broken stream as one non-streaming request, so the final answer can
+        // arrive as a complete `assistant` message only, or complete a half-streamed one.
+        let (content, _) = collect_claude(&[
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"看图"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"看图"}]}}"#,
+            CLAUDE_TOOL_START,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"答案 B"}]}}"#,
+        ]);
+        assert_eq!(content, "看图\n\n答案 B");
+
+        let (content, _) = collect_claude(&[
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"int main() {"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"int main() {}"}]}}"#,
+        ]);
+        assert_eq!(content, "int main() {}");
+    }
+
+    #[test]
+    fn claude_error_subtypes_are_errors() {
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":false,"errors":["boom"]}"#;
+        assert_eq!(
+            parse_claude_stream_line(line),
+            Some(ClaudeStreamEvent::Error("boom".to_string()))
+        );
+    }
+
+    #[test]
+    fn block_stream_only_adds_the_missing_newlines() {
+        let mut block = BlockStream::default();
+        block.start_block();
+        assert_eq!(block.push("a\n"), "a\n");
+        block.start_block();
+        assert_eq!(block.push("b"), "\nb");
+        assert_eq!(block.push("\n"), "\n");
+        assert_eq!(block.push("\n"), "\n");
+        block.start_block();
+        assert_eq!(block.push("c"), "c");
+    }
+
+    #[test]
+    fn outdated_cli_gets_an_upgrade_hint() {
+        for raw in [
+            "error: unknown option '--tools'",
+            "error: unexpected argument '--ephemeral' found",
+        ] {
+            let msg = friendly_cli_error("X", "请登录", raw, Some(1)).to_string();
+            assert!(msg.contains("版本过旧"), "{msg}");
+        }
+    }
+
     #[test]
     fn codex_stream_state_deduplicates_updated_and_completed_items() {
         let mut state = CodexStreamState::default();
@@ -1105,7 +1308,6 @@ mod tests {
     #[cfg(unix)]
     mod mock_cli_tests {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         struct ScriptDir(PathBuf);
         impl Drop for ScriptDir {
@@ -1126,11 +1328,17 @@ mod tests {
                 nanos
             ));
             std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("source.txt");
+            std::fs::write(&source, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            // Let another process write the executable: a write handle opened here can leak into a
+            // child that a parallel test forks, and running the script then fails with ETXTBSY.
             let script = dir.join("mock_cli.sh");
-            std::fs::write(&script, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
+            let installed = std::process::Command::new("install")
+                .args(["-m", "755"])
+                .args([&source, &script])
+                .status()
+                .unwrap();
+            assert!(installed.success());
             (ScriptDir(dir), script)
         }
 
@@ -1215,6 +1423,204 @@ echo '{"type":"turn.completed"}'"#,
             .unwrap();
             assert_eq!(thinking, "推理");
             assert_eq!(content, "代码");
+        }
+
+        const CLAUDE_TEXT: &str = r#"echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"int main() {"}}}'"#;
+        const CLAUDE_RESULT: &str =
+            r#"echo '{"type":"result","subtype":"success","is_error":false,"result":""}'"#;
+
+        async fn run_claude(name: &str, body: &str, idle: Duration) -> (Result<()>, String) {
+            let (_dir, script) = make_mock_script(name, &format!("cat >/dev/null\n{body}"));
+            let cfg = AppConfig {
+                claude_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let mut content = String::new();
+            let res = stream_solve_claude_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                &[],
+                None,
+                1,
+                &counter,
+                idle,
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                |kind, delta| {
+                    if kind == DeltaKind::Content {
+                        content.push_str(&delta);
+                    }
+                },
+            )
+            .await;
+            (res, content)
+        }
+
+        async fn run_codex(name: &str, body: &str) -> (Result<()>, String) {
+            let (_dir, script) = make_mock_script(name, &format!("cat >/dev/null\n{body}"));
+            let cfg = AppConfig {
+                codex_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let mut content = String::new();
+            let res = stream_solve_codex_with_timeouts(
+                &cfg,
+                &sample_shots(),
+                &[],
+                None,
+                1,
+                &counter,
+                Duration::from_secs(5),
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                |kind, delta| {
+                    if kind == DeltaKind::Content {
+                        content.push_str(&delta);
+                    }
+                },
+            )
+            .await;
+            (res, content)
+        }
+
+        #[tokio::test]
+        async fn claude_answer_without_result_event_is_reported_as_cut_off() {
+            let (res, content) = run_claude("cut", CLAUDE_TEXT, Duration::from_secs(5)).await;
+            assert_eq!(content, "int main() {", "{res:?}");
+            assert!(res.unwrap_err().to_string().contains("响应中断"));
+        }
+
+        #[tokio::test]
+        async fn claude_result_without_answer_is_an_error() {
+            let (res, content) = run_claude("blank", CLAUDE_RESULT, Duration::from_secs(5)).await;
+            assert!(content.is_empty());
+            assert!(res.unwrap_err().to_string().contains("没有给出最终答案"));
+        }
+
+        /// A helper started by the CLI inherits its pipes and outlives it, or the CLI itself hangs
+        /// after answering: the finished answer must be reported as finished, and promptly.
+        #[tokio::test]
+        async fn finished_answer_is_not_held_back_by_lingering_processes() {
+            for (name, linger) in [
+                ("linger_self", "sleep 30"),
+                ("linger_both", "sleep 30 &"),
+                ("linger_stderr", "sleep 30 >/dev/null &"),
+            ] {
+                let started = std::time::Instant::now();
+                let body = format!("{CLAUDE_TEXT}\n{CLAUDE_RESULT}\n{linger}");
+                let (res, content) = run_claude(name, &body, Duration::from_secs(10)).await;
+                assert!(res.is_ok(), "{name}: {res:?}");
+                assert_eq!(content, "int main() {");
+                assert!(started.elapsed() < Duration::from_secs(8), "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn codex_survives_a_reconnect_notice() {
+            let (res, content) = run_codex(
+                "reconnect",
+                r#"echo '{"type":"error","message":"Reconnecting... 1/4 (stream disconnected)"}'
+sleep 0.1
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"答案"}}'
+echo '{"type":"turn.completed"}'"#,
+            )
+            .await;
+            res.unwrap();
+            assert_eq!(content, "答案");
+        }
+
+        #[tokio::test]
+        async fn codex_reports_the_last_notice_when_the_run_fails() {
+            for (name, exit) in [("notice_exit1", 1), ("notice_exit0", 0)] {
+                let body = format!(
+                    r#"echo '{{"type":"error","message":"usage limit reached"}}'
+exit {exit}"#
+                );
+                let (res, _) = run_codex(name, &body).await;
+                let msg = res.unwrap_err().to_string();
+                assert!(msg.contains("usage limit reached"), "{msg}");
+            }
+        }
+
+        #[tokio::test]
+        async fn codex_messages_are_separated_and_prompt_marker_is_not_an_image() {
+            // Echoes its last two arguments back so the command line is covered as well.
+            let (res, content) = run_codex(
+                "separate",
+                r###"echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"我先看图。"}}'
+echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"## 1. 答案"}}'
+echo "{\"type\":\"item.completed\",\"item\":{\"id\":\"i3\",\"type\":\"agent_message\",\"text\":\"args: ${*: -2}\"}}"
+echo '{"type":"turn.completed"}'"###,
+            )
+            .await;
+            res.unwrap();
+            assert_eq!(content, "我先看图。\n\n## 1. 答案\n\nargs: -- -");
+        }
+
+        #[tokio::test]
+        async fn claude_gets_no_tool_besides_read() {
+            let echo_args = r#"echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$(printf '[%s]' "$@")\"}""#;
+            let (res, args) = run_claude("args", echo_args, Duration::from_secs(5)).await;
+            res.unwrap();
+            assert!(
+                args.contains("[--tools][Read][--strict-mcp-config]"),
+                "{args}"
+            );
+            assert!(args.contains("[--no-session-persistence]"), "{args}");
+            assert!(!args.contains("allowedTools"), "{args}");
+        }
+
+        #[cfg(target_os = "linux")]
+        fn is_running(pid: i32) -> bool {
+            // A killed process stays visible as a zombie until its new parent reaps it.
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with('Z')))
+                .unwrap_or(false)
+        }
+
+        /// `codex` from npm is a node launcher around the real binary; stopping has to end both.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn aborting_a_run_kills_the_whole_process_tree() {
+            let (dir, script) = make_mock_script(
+                "tree",
+                r#"sleep 30 &
+cd "$(dirname "$0")" && echo $! >pid.tmp && mv pid.tmp grandchild.pid
+wait"#,
+            );
+            let pid_file = dir.0.join("grandchild.pid");
+            let cfg = AppConfig {
+                claude_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            let counter = Arc::new(AtomicU64::new(1));
+            let task = tokio::spawn(async move {
+                stream_solve_claude(&cfg, &sample_shots(), &[], None, 1, &counter, |_, _| {}).await
+            });
+
+            let mut pid = None;
+            for _ in 0..200 {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    pid = text.trim().parse::<i32>().ok();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let pid = pid.expect("mock CLI should start its helper");
+            assert!(is_running(pid));
+
+            task.abort();
+            let _ = task.await;
+            for _ in 0..80 {
+                if !is_running(pid) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("helper process {pid} survived the abort");
         }
     }
 }

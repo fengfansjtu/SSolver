@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod capture;
+mod cli_process;
 pub mod cli_providers;
 pub mod config;
 pub mod focus;
@@ -1134,7 +1135,14 @@ fn quit_application(app: &AppHandle) {
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_clone.state::<AppState>();
-        let _ = begin_request(&state).await;
+        // Wait for the aborted task to be dropped: that is what kills a running CLI and removes
+        // its temporary screenshots, and exiting first would leave both behind.
+        state.request_counter.fetch_add(1, Ordering::SeqCst);
+        let running = state.active_task.lock().await.take();
+        if let Some(task) = running {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
         let _ = app_clone.global_shortcut().unregister_all();
         app_clone.exit(0);
     });

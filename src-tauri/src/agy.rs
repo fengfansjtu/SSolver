@@ -1,4 +1,5 @@
 use crate::capture::CapturedImage;
+use crate::cli_process::{write_temp_screenshots, DONE_EXIT_GRACE};
 use crate::config::AppConfig;
 use crate::llm::{build_system_prompt, ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
@@ -25,14 +26,6 @@ pub enum AgyStreamEvent {
     Delta(String),
     Done(Option<String>),
     Error(String),
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
@@ -522,26 +515,12 @@ where
         )
     })?;
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("ssolver_agy_{}_{}", std::process::id(), request_id));
-    std::fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("创建临时截图目录失败: {}", tmp_dir.display()))?;
-    let _guard = TempDirGuard(tmp_dir.clone());
-
-    let mut image_paths = Vec::with_capacity(screenshots.len());
-    for (idx, shot) in screenshots.iter().enumerate() {
-        let bytes = decode_data_url(&shot.data_url)?;
-        let img_path = tmp_dir.join(format!("screen_{}.jpg", idx + 1));
-        std::fs::write(&img_path, &bytes)
-            .with_context(|| format!("写入临时截图失败: {}", img_path.display()))?;
-        image_paths.push(img_path);
-    }
-
+    let (tmp_dir, image_paths) = write_temp_screenshots("agy", screenshots)?;
     let prompt = build_agy_prompt(cfg, &image_paths, prior_turns, user_text)?;
 
-    let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
+    let tmp_dir_str = tmp_dir.path().to_string_lossy().to_string();
     let mut cmd = configure_command(&bin, &cfg.agy_proxy);
-    cmd.current_dir(&tmp_dir).args([
+    cmd.current_dir(tmp_dir.path()).args([
         "-p",
         &prompt,
         "--add-dir",
@@ -642,6 +621,9 @@ where
                         }
                     }
                 }
+                // The answer is final: do not wait for EOF, which a helper process that
+                // inherited the pipe can hold back until the idle timeout turns it into an error.
+                break;
             }
             Some(AgyStreamEvent::Error(err)) => {
                 let _ = child.kill().await;
@@ -652,11 +634,23 @@ where
         }
     }
 
-    let status = match tokio::time::timeout(exit_timeout, child.wait()).await {
+    if got_success && !received_any {
+        return Err(anyhow!("agy 未返回有效答案，请检查所选模型及截图读取情况"));
+    }
+
+    let exit_limit = if got_success {
+        DONE_EXIT_GRACE.min(exit_timeout)
+    } else {
+        exit_timeout
+    };
+    let status = match tokio::time::timeout(exit_limit, child.wait()).await {
         Ok(res) => res.context("等待 agy CLI 退出失败")?,
         Err(_) => {
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if got_success {
+                return Ok(());
+            }
             return Err(anyhow!(
                 "agy CLI 输出结束后未在 {}s 内退出，已强制终止",
                 exit_timeout.as_secs()
@@ -703,10 +697,6 @@ where
         return Err(anyhow!(
             "agy 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
         ));
-    }
-
-    if !received_any {
-        return Err(anyhow!("agy 未返回有效答案，请检查所选模型及截图读取情况"));
     }
 
     Ok(())
@@ -852,7 +842,6 @@ mod tests {
     #[cfg(unix)]
     mod mock_cli_tests {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         struct ScriptDir(PathBuf);
         impl Drop for ScriptDir {
@@ -873,11 +862,17 @@ mod tests {
                 nanos
             ));
             std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("source.txt");
+            std::fs::write(&source, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            // Let another process write the executable: a write handle opened here can leak into a
+            // child that a parallel test forks, and running the script then fails with ETXTBSY.
             let script = dir.join("mock_agy.sh");
-            std::fs::write(&script, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-            let mut perms = std::fs::metadata(&script).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script, perms).unwrap();
+            let installed = std::process::Command::new("install")
+                .args(["-m", "755"])
+                .args([&source, &script])
+                .status()
+                .unwrap();
+            assert!(installed.success());
             (ScriptDir(dir), script)
         }
 
@@ -1027,6 +1022,42 @@ exit 0"#,
             .await
             .unwrap_err();
             assert!(err.to_string().contains("无响应"));
+        }
+
+        #[tokio::test]
+        async fn finished_agy_answer_is_not_held_back_by_an_open_pipe() {
+            for (name, linger) in [("linger_self", "sleep 30"), ("linger_child", "sleep 30 &")] {
+                let (_dir, script) = make_mock_script(
+                    name,
+                    &format!(
+                        r#"echo '{{"event":"result","result":{{"status":"SUCCESS","response":"答案"}}}}'
+{linger}"#
+                    ),
+                );
+                let cfg = AppConfig {
+                    agy_cli_path: script.to_string_lossy().to_string(),
+                    ..AppConfig::default()
+                };
+                let counter = Arc::new(AtomicU64::new(1));
+                let mut out = String::new();
+                let started = std::time::Instant::now();
+                stream_solve_agy_with_timeouts(
+                    &cfg,
+                    &sample_shots(),
+                    &[],
+                    None,
+                    1,
+                    &counter,
+                    Duration::from_secs(10),
+                    Duration::from_secs(20),
+                    Duration::from_secs(5),
+                    |_, d| out.push_str(&d),
+                )
+                .await
+                .expect("the finished answer should be kept");
+                assert_eq!(out, "答案");
+                assert!(started.elapsed() < Duration::from_secs(8), "{name}");
+            }
         }
 
         #[tokio::test]

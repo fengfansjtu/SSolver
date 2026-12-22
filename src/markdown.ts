@@ -36,6 +36,11 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
+/** Escapes markdown text but keeps entities such as `&lt;` that the model already wrote. */
+function escapeText(raw: string): string {
+  return escapeHtml(raw).replace(/&amp;(#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|\w+);/g, "&$1;");
+}
+
 function normalizeLanguage(lang?: string): string {
   const cleaned = (lang || "").trim().toLowerCase();
   if (!cleaned) return "plaintext";
@@ -85,6 +90,13 @@ const renderer: RendererObject = {
   },
   html({ text }: Tokens.HTML | Tokens.Tag): string {
     return escapeHtml(text);
+  },
+  // marked passes text after an inline <code>/<pre>/<kbd>/<script> tag through unescaped, on the
+  // assumption that such raw HTML is wanted. Here it never is, so ignore its `escaped` flag.
+  text(token: Tokens.Text | Tokens.Escape): string {
+    return "tokens" in token && token.tokens
+      ? this.parser.parseInline(token.tokens)
+      : escapeText(token.text);
   },
   link({ href, tokens }: Tokens.Link): string {
     const inner = this.parser.parseInline(tokens);

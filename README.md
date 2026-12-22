@@ -27,8 +27,8 @@
 - **多模型后端支持**：
   - **OpenAI 兼容 API**：支持 OpenAI、Gemini（OpenAI 兼容端点）、OpenRouter、OneAPI/NewAPI 中转或本地 Ollama / vLLM 多模态模型。
   - **本机 `agy` CLI（免 API Key）**：直接复用本机已登录的 Antigravity CLI（`agy`）及其 Gemini 模型额度，流式读取截图并输出解答。
-  - **本机 `claude` CLI（免 API Key）**：复用本机 Claude Code CLI（`claude`）及已登录订阅/环境变量，以只读模式读取截图并流式输出思考过程与解答。
-  - **本机 `codex` CLI（免 API Key）**：复用本机 OpenAI Codex CLI（`codex`）及已登录额度，通过 `--image` 识图并流式输出解答。
+  - **本机 `claude` CLI（免 API Key）**：复用本机 Claude Code CLI（`claude`）及已登录订阅/环境变量，只开放读取截图的 `Read` 工具（不能执行命令或修改文件）、不保存会话记录，并流式输出思考过程与解答。
+  - **本机 `codex` CLI（免 API Key）**：复用本机 OpenAI Codex CLI（`codex`）及已登录额度，在只读沙箱中通过 `--image` 识图并输出解答，不保存会话记录。
 - **一键复制**：流式 Markdown + 语法高亮渲染，支持单代码块「复制代码」与「复制全文」。
 
 ---
