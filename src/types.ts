@@ -29,7 +29,10 @@ export interface AppConfig {
   exclude_from_capture: boolean;
 }
 
-export interface AgyModelInfo {
+export type CliProvider = "agy_cli" | "claude_cli" | "codex_cli";
+
+/** A model offered by a local CLI; `id` is what gets passed to its `--model` option. */
+export interface CliModelInfo {
   id: string;
   label: string;
 }
@@ -112,12 +115,25 @@ export const SUPPORTED_LANGUAGES = [
   "TypeScript",
 ] as const;
 
-export const DEFAULT_AGY_MODELS: AgyModelInfo[] = [
-  { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
-  { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
-  { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
-  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
-  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
-  { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
-  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
-];
+/** Offered until the CLI itself has been asked for its models, or when that fails. */
+export const FALLBACK_CLI_MODELS: Record<CliProvider, CliModelInfo[]> = {
+  agy_cli: [
+    { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+    { id: "gemini-4-hydrogen-low", label: "Gemini 4 Hydrogen (Low)" },
+    { id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+    { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+    { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+  ],
+  claude_cli: [
+    { id: "sonnet", label: "Sonnet" },
+    { id: "opus", label: "Opus" },
+    { id: "haiku", label: "Haiku" },
+  ],
+  codex_cli: [
+    { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" },
+    { id: "gpt-6.3-astra", label: "GPT-6.3-Astra" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+  ],
+};

@@ -660,8 +660,10 @@ kbd {
   gap: 6px;
 }
 
-.input-with-btn input {
+.input-with-btn input,
+.input-with-btn select {
   flex: 1;
+  min-width: 0;
 }
 
 .settings-footer {

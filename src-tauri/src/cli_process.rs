@@ -7,6 +7,7 @@ use crate::llm::DeltaKind;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -574,6 +575,77 @@ pub(crate) async fn run_streaming_cli(
     check_cli_answer(cli_label, login_hint, stream.answered(), got_done)
 }
 
+/// A model the user can pick for a CLI backend; `id` is what its `--model` option takes.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CliModelInfo {
+    pub id: String,
+    pub label: String,
+}
+
+/// How long a CLI may take to answer a question about itself, such as which models it offers.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs a short CLI command to its end and returns what it printed. Like a solve, it runs in an
+/// empty private directory, so no project settings from the current directory apply.
+pub(crate) async fn run_cli_query(
+    cli_label: &str,
+    login_hint: &str,
+    bin: &Path,
+    mut cmd: Command,
+    stdin: Option<&str>,
+) -> Result<String> {
+    let dir = PrivateTempDir::create("query")?;
+    cmd.current_dir(dir.path())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    ProcessTree::prepare(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
+    let mut tree = ProcessTree::attach(&child);
+
+    // Queries are far smaller than a pipe buffer, so this cannot block on a CLI that never reads.
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        let _ = pipe.write_all(text.as_bytes()).await;
+    }
+
+    let finished = child.wait_with_output();
+    tokio::pin!(finished);
+    let Ok(output) = tokio::time::timeout(QUERY_TIMEOUT, &mut finished).await else {
+        tree.kill();
+        return Err(anyhow!(
+            "{cli_label} 在 {}s 内没有响应，请检查网络或代理设置",
+            QUERY_TIMEOUT.as_secs()
+        ));
+    };
+    tree.release();
+    let output = output.with_context(|| format!("读取 {cli_label} 输出失败"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(friendly_cli_error(
+            cli_label,
+            login_hint,
+            raw,
+            output.status.code(),
+        ));
+    }
+    Ok(stdout.into_owned())
+}
+
 async fn terminate(child: &mut Child, tree: &mut ProcessTree) {
     tree.kill();
     let _ = child.start_kill();
@@ -619,7 +691,10 @@ pub(crate) fn friendly_cli_error(
     exit_code: Option<i32>,
 ) -> anyhow::Error {
     let lower = raw.to_lowercase();
-    if lower.contains("unknown option") || lower.contains("unexpected argument") {
+    if lower.contains("unknown option")
+        || lower.contains("unexpected argument")
+        || lower.contains("unrecognized subcommand")
+    {
         return anyhow!(
             "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
             raw.trim().chars().take(180).collect::<String>()

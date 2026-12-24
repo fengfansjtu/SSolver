@@ -1,28 +1,19 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::{
-    configure_command, format_cli_missing_error, friendly_cli_error, normalize_proxy_url,
-    resolve_cli_binary, run_streaming_cli, write_temp_screenshots, CliRun, CliStream, CliTimeouts,
-    LineAction,
+    configure_command, format_cli_missing_error, normalize_proxy_url, resolve_cli_binary,
+    run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo, CliRun, CliStream,
+    CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
 use crate::llm::{ConversationTurn, DeltaKind};
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 
 const AGY_LABEL: &str = "agy CLI";
 const AGY_LOGIN_HINT: &str = "请先在终端运行 `agy login` 完成认证";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AgyModelInfo {
-    pub id: String,
-    pub label: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStreamEvent {
@@ -38,7 +29,7 @@ pub fn resolve_agy_binary(configured: &str) -> Option<PathBuf> {
 }
 
 /// Parses `agy models` stdout (cleaning terminal `\r` spinner frames) into `(id, label)` entries.
-pub fn parse_agy_models_output(raw: &str) -> Vec<AgyModelInfo> {
+pub fn parse_agy_models_output(raw: &str) -> Vec<CliModelInfo> {
     let mut out = Vec::new();
     for raw_line in raw.lines() {
         let after_cr = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
@@ -65,8 +56,8 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<AgyModelInfo> {
             .filter(|s| !s.is_empty())
             .unwrap_or(id)
             .to_string();
-        if !out.iter().any(|m: &AgyModelInfo| m.id == id) {
-            out.push(AgyModelInfo {
+        if !out.iter().any(|m: &CliModelInfo| m.id == id) {
+            out.push(CliModelInfo {
                 id: id.to_string(),
                 label,
             });
@@ -124,39 +115,14 @@ pub fn parse_agy_stream_line(raw_line: &str) -> Option<AgyStreamEvent> {
     }
 }
 
-pub async fn list_agy_models(configured_path: &str, proxy: &str) -> Result<Vec<AgyModelInfo>> {
+pub async fn list_agy_models(configured_path: &str, proxy: &str) -> Result<Vec<CliModelInfo>> {
     let bin = resolve_agy_binary(configured_path).ok_or_else(|| {
         anyhow!("未找到本机 agy CLI（请确认已安装 Antigravity CLI 或填写正确的可执行文件路径）")
     })?;
 
     let mut cmd = configure_command(&bin, proxy);
-    cmd.arg("models")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-        .await
-        .map_err(|_| anyhow!("执行 agy models 超时"))?
-        .with_context(|| format!("启动 agy CLI 失败: {}", bin.display()))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
-        let combined = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(friendly_cli_error(
-            AGY_LABEL,
-            AGY_LOGIN_HINT,
-            combined,
-            output.status.code(),
-        ));
-    }
+    cmd.arg("models");
+    let stdout = run_cli_query(AGY_LABEL, AGY_LOGIN_HINT, &bin, cmd, None).await?;
 
     let models = parse_agy_models_output(&stdout);
     if models.is_empty() {
@@ -285,6 +251,7 @@ pub async fn stream_solve_agy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parse_agy_models_output_strips_spinner_and_parses_ids() {

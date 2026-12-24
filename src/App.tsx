@@ -5,10 +5,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { renderMarkdown } from "./markdown";
 import { RequestGate } from "./requestGate";
 import {
-  DEFAULT_AGY_MODELS,
+  FALLBACK_CLI_MODELS,
   SUPPORTED_LANGUAGES,
-  type AgyModelInfo,
   type AppConfig,
+  type CliModelInfo,
+  type CliProvider,
   type ClickThroughEvent,
   type ConversationTurn,
   type HeightModeEvent,
@@ -54,16 +55,23 @@ const DEFAULT_CONFIG: AppConfig = {
 interface CliBackendMeta {
   label: string;
   binaryName: string;
-  modelField: "claude_model" | "codex_model";
-  proxyField: "claude_proxy" | "codex_proxy";
-  pathField: "claude_cli_path" | "codex_cli_path";
-  availableField: "claude_available" | "codex_available";
-  resolvedPathField: "claude_resolved_path" | "codex_resolved_path";
-  presets: string[];
-  modelPlaceholder: string;
+  modelField: "agy_model" | "claude_model" | "codex_model";
+  proxyField: "agy_proxy" | "claude_proxy" | "codex_proxy";
+  pathField: "agy_cli_path" | "claude_cli_path" | "codex_cli_path";
+  availableField: "agy_available" | "claude_available" | "codex_available";
+  resolvedPathField: "agy_resolved_path" | "claude_resolved_path" | "codex_resolved_path";
 }
 
-const CLI_BACKEND_META: Record<"claude_cli" | "codex_cli", CliBackendMeta> = {
+const CLI_BACKEND_META: Record<CliProvider, CliBackendMeta> = {
+  agy_cli: {
+    label: "agy CLI",
+    binaryName: "agy",
+    modelField: "agy_model",
+    proxyField: "agy_proxy",
+    pathField: "agy_cli_path",
+    availableField: "agy_available",
+    resolvedPathField: "agy_resolved_path",
+  },
   claude_cli: {
     label: "Claude Code CLI",
     binaryName: "claude",
@@ -72,8 +80,6 @@ const CLI_BACKEND_META: Record<"claude_cli" | "codex_cli", CliBackendMeta> = {
     pathField: "claude_cli_path",
     availableField: "claude_available",
     resolvedPathField: "claude_resolved_path",
-    presets: ["sonnet", "opus", "haiku"],
-    modelPlaceholder: "留空使用 CLI 默认模型（或填 sonnet / opus / 完整模型 ID）",
   },
   codex_cli: {
     label: "Codex CLI",
@@ -83,10 +89,12 @@ const CLI_BACKEND_META: Record<"claude_cli" | "codex_cli", CliBackendMeta> = {
     pathField: "codex_cli_path",
     availableField: "codex_available",
     resolvedPathField: "codex_resolved_path",
-    presets: ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra"],
-    modelPlaceholder: "留空使用 CLI 默认模型（或填 gpt-6.2-sol / gpt-6.3-astra / gpt-6.1-terra 等）",
   },
 };
+
+function isCliProvider(provider: string): provider is CliProvider {
+  return provider in CLI_BACKEND_META;
+}
 
 function formatProviderBadge(cfg: AppConfig): string {
   switch (cfg.provider) {
@@ -246,6 +254,85 @@ function ProxyField({
   );
 }
 
+/** What a CLI answered when asked for its models; `models` stays null until it did. */
+interface CliModelList {
+  models: CliModelInfo[] | null;
+  loading: boolean;
+  error: string | null;
+}
+
+/** Select value of the "enter an ID by hand" entry; not a possible model ID. */
+const CUSTOM_MODEL = "<custom>";
+
+/** Model picker filled from the CLI. Models the CLI does not list (e.g. behind a relay) can still
+ *  be entered by hand. */
+function CliModelField({
+  provider,
+  value,
+  list,
+  onChange,
+  onRefresh,
+}: {
+  provider: CliProvider;
+  value: string;
+  list: CliModelList | undefined;
+  onChange: (value: string) => void;
+  onRefresh: () => void;
+}) {
+  const [custom, setCustom] = useState(false);
+  const { label, binaryName } = CLI_BACKEND_META[provider];
+  const loading = list?.loading ?? false;
+  const models = list?.models ?? FALLBACK_CLI_MODELS[provider];
+  const current = value.trim();
+  const isListed = !current || models.some((m) => m.id === current);
+
+  let hint = "";
+  if (loading) hint = `正在从本机 ${binaryName} 获取模型列表…`;
+  else if (list?.error) {
+    hint = `获取模型列表失败，当前显示${list.models ? "上次获取的" : "内置"}列表：${list.error}`;
+  } else if (list?.models) hint = `已从本机 ${binaryName} 获取 ${list.models.length} 个模型`;
+
+  return (
+    <div className="form-group">
+      <label>{label} 模型</label>
+      <div className="input-with-btn">
+        <select
+          value={custom ? CUSTOM_MODEL : current}
+          onChange={(e) => {
+            const picked = e.target.value;
+            setCustom(picked === CUSTOM_MODEL);
+            if (picked !== CUSTOM_MODEL) onChange(picked);
+          }}
+        >
+          <option value="">CLI 默认模型</option>
+          {!isListed && !custom && <option value={current}>{current}</option>}
+          {models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label === m.id ? m.id : `${m.label} (${m.id})`}
+            </option>
+          ))}
+          <option value={CUSTOM_MODEL}>自定义模型 ID…</option>
+        </select>
+        <button type="button" className="btn" onClick={onRefresh} disabled={loading}>
+          {loading ? "获取中..." : "刷新列表"}
+        </button>
+      </div>
+      {custom && (
+        <input
+          type="text"
+          autoFocus
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="填写完整模型 ID（留空使用 CLI 默认模型）"
+        />
+      )}
+      {hint && (
+        <span className={`field-hint ${loading ? "" : list?.error ? "warn" : "ok"}`}>{hint}</span>
+      )}
+    </div>
+  );
+}
+
 /** Bounds of `cli_timeout_secs`, as enforced by the backend. */
 const CLI_TIMEOUT_MIN = 60;
 const CLI_TIMEOUT_MAX = 3600;
@@ -301,8 +388,7 @@ export default function App() {
   const [copiedFull, setCopiedFull] = useState(false);
   const [configWarningDismissed, setConfigWarningDismissed] = useState(false);
   const [manualHeight, setManualHeight] = useState(false);
-  const [agyModels, setAgyModels] = useState<AgyModelInfo[]>(DEFAULT_AGY_MODELS);
-  const [loadingAgyModels, setLoadingAgyModels] = useState(false);
+  const [cliModels, setCliModels] = useState<Partial<Record<CliProvider, CliModelList>>>({});
 
   const requestGateRef = useRef(new RequestGate());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -706,26 +792,33 @@ export default function App() {
     }
   };
 
-  const handleRefreshAgyModels = async () => {
-    setLoadingAgyModels(true);
-    setTestResult(null);
+  const loadCliModels = async (provider: CliProvider) => {
+    const meta = CLI_BACKEND_META[provider];
+    const update = (change: Partial<CliModelList>) =>
+      setCliModels((prev) => ({
+        ...prev,
+        [provider]: { models: null, error: null, ...prev[provider], loading: false, ...change },
+      }));
+    update({ loading: true });
     try {
-      const list = await invoke<AgyModelInfo[]>("list_agy_models", {
-        agyCliPath: draftConfig.agy_cli_path,
-        agyProxy: draftConfig.agy_proxy,
+      const models = await invoke<CliModelInfo[]>("list_cli_models", {
+        provider,
+        cliPath: draftConfig[meta.pathField],
+        proxy: draftConfig[meta.proxyField],
       });
-      if (list.length > 0) {
-        setAgyModels(list);
-        setTestResult({ ok: true, msg: `已刷新 ${list.length} 个本机 agy 模型` });
-      } else {
-        setTestResult({ ok: false, msg: "agy models 未返回可用模型" });
-      }
+      update({ models, error: null });
     } catch (err) {
-      setTestResult({ ok: false, msg: String(err) });
-    } finally {
-      setLoadingAgyModels(false);
+      update({ error: String(err) });
     }
   };
+
+  // Ask a CLI for its models the first time its settings are shown; "刷新列表" asks again.
+  useEffect(() => {
+    const provider = draftConfig.provider;
+    if (!showSettings || !isCliProvider(provider)) return;
+    const known = cliModels[provider];
+    if (!known?.models && !known?.loading) void loadCliModels(provider);
+  }, [showSettings, draftConfig.provider]);
 
   const handleSwitchProvider = async (
     provider: "openai" | "agy_cli" | "claude_cli" | "codex_cli"
@@ -788,15 +881,6 @@ export default function App() {
     !sessionInfo?.has_env_api_key &&
     !config.api_base_url.includes("127.0.0.1") &&
     !config.api_base_url.includes("localhost");
-
-  const agyModelOptions = useMemo(() => {
-    const base = agyModels.length > 0 ? agyModels : DEFAULT_AGY_MODELS;
-    const current = draftConfig.agy_model.trim();
-    if (current && !base.some((m) => m.id === current)) {
-      return [{ id: current, label: current }, ...base];
-    }
-    return base;
-  }, [agyModels, draftConfig.agy_model]);
 
   const isBusy = solveState === "capturing" || solveState === "streaming";
 
@@ -1079,84 +1163,10 @@ export default function App() {
               </select>
             </div>
 
-            {draftConfig.provider === "agy_cli" ? (
-              <>
-                <div className="form-group">
-                  <label>Gemini / agy 模型</label>
-                  <div className="input-with-btn">
-                    <select
-                      value={draftConfig.agy_model}
-                      onChange={(e) =>
-                        setDraftConfig({ ...draftConfig, agy_model: e.target.value })
-                      }
-                    >
-                      {agyModelOptions.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label} ({m.id})
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleRefreshAgyModels()}
-                      disabled={loadingAgyModels}
-                    >
-                      {loadingAgyModels ? "刷新中..." : "刷新列表"}
-                    </button>
-                  </div>
-                </div>
-
-                <ProxyField
-                  value={draftConfig.agy_proxy}
-                  emptyMeans="沿用系统环境"
-                  onChange={(proxy) => setDraftConfig({ ...draftConfig, agy_proxy: proxy })}
-                />
-
-                <CliTimeoutField
-                  value={draftConfig.cli_timeout_secs}
-                  onChange={(secs) => setDraftConfig({ ...draftConfig, cli_timeout_secs: secs })}
-                />
-
-                <div className="form-row">
-                  <div className="form-group">
-                    <label>agy CLI 路径</label>
-                    <input
-                      type="text"
-                      value={draftConfig.agy_cli_path}
-                      onChange={(e) =>
-                        setDraftConfig({ ...draftConfig, agy_cli_path: e.target.value })
-                      }
-                      placeholder="agy"
-                    />
-                    <span className={`field-hint ${sessionInfo?.agy_available ? "ok" : "warn"}`}>
-                      {sessionInfo?.agy_available
-                        ? `已检测到: ${sessionInfo.agy_resolved_path}`
-                        : "未在默认路径检测到 agy，请确认已安装或填绝对路径"}
-                    </span>
-                  </div>
-
-                  <div className="form-group">
-                    <label>默认参考代码语言</label>
-                    <select
-                      value={draftConfig.language}
-                      onChange={(e) =>
-                        setDraftConfig({ ...draftConfig, language: e.target.value })
-                      }
-                    >
-                      {SUPPORTED_LANGUAGES.map((lang) => (
-                        <option key={lang} value={lang}>
-                          {lang}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              </>
-            ) : draftConfig.provider === "claude_cli" || draftConfig.provider === "codex_cli" ? (
+            {isCliProvider(draftConfig.provider) ? (
               (() => {
-                const meta = CLI_BACKEND_META[draftConfig.provider];
-                const currentModel = draftConfig[meta.modelField];
+                const provider = draftConfig.provider;
+                const meta = CLI_BACKEND_META[provider];
                 const currentProxy = draftConfig[meta.proxyField];
                 const currentPath = draftConfig[meta.pathField];
                 const isAvailable = sessionInfo?.[meta.availableField] ?? false;
@@ -1164,51 +1174,16 @@ export default function App() {
 
                 return (
                   <>
-                    <div className="form-group">
-                      <label>{meta.label} 模型（可选，留空使用 CLI 默认配置）</label>
-                      <div className="input-with-btn">
-                        <input
-                          type="text"
-                          value={currentModel}
-                          onChange={(e) =>
-                            setDraftConfig({
-                              ...draftConfig,
-                              [meta.modelField]: e.target.value,
-                            })
-                          }
-                          placeholder={meta.modelPlaceholder}
-                        />
-                        {meta.presets.map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              setDraftConfig({
-                                ...draftConfig,
-                                [meta.modelField]: preset,
-                              })
-                            }
-                          >
-                            {preset}
-                          </button>
-                        ))}
-                        {currentModel && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              setDraftConfig({
-                                ...draftConfig,
-                                [meta.modelField]: "",
-                              })
-                            }
-                          >
-                            默认
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                    <CliModelField
+                      key={provider}
+                      provider={provider}
+                      value={draftConfig[meta.modelField]}
+                      list={cliModels[provider]}
+                      onChange={(model) =>
+                        setDraftConfig({ ...draftConfig, [meta.modelField]: model })
+                      }
+                      onRefresh={() => void loadCliModels(provider)}
+                    />
 
                     <ProxyField
                       value={currentProxy}

@@ -1,7 +1,8 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::{
     configure_command, format_cli_missing_error, normalize_proxy_url, resolve_cli_binary,
-    run_streaming_cli, write_temp_screenshots, CliRun, CliStream, CliTimeouts, LineAction,
+    run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo, CliRun, CliStream,
+    CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
@@ -478,6 +479,101 @@ impl CliStream for CodexStreamState {
     }
 }
 
+/// Asks Claude Code for its start-up information, which lists the models of the logged-in account.
+/// No prompt follows, so this uses no quota.
+const CLAUDE_INIT_REQUEST: &str = concat!(
+    r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#,
+    "\n"
+);
+
+/// Reads the models from the reply to `CLAUDE_INIT_REQUEST`.
+fn parse_claude_models(stdout: &str) -> Vec<CliModelInfo> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|v| v["type"] == "control_response")
+        .find_map(|v| v["response"]["response"]["models"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        // The UI has its own "CLI default" entry, which leaves out `--model` altogether.
+        .filter(|m| m["value"] != "default")
+        .filter_map(|m| model_info(&m["value"], &m["displayName"]))
+        .collect()
+}
+
+/// Reads the catalog printed by `codex debug models`, without the models Codex itself hides.
+fn parse_codex_models(stdout: &str) -> Vec<CliModelInfo> {
+    let catalog: Value = serde_json::from_str(stdout.trim()).unwrap_or_default();
+    let mut models: Vec<&Value> = catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"].as_str().unwrap_or("list") == "list")
+        .collect();
+    models.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));
+    models
+        .into_iter()
+        .filter_map(|m| {
+            let mut info = model_info(&m["slug"], &m["display_name"])?;
+            let text_only = m["input_modalities"]
+                .as_array()
+                .is_some_and(|kinds| !kinds.iter().any(|k| k == "image"));
+            if text_only {
+                info.label.push_str("（不支持识图）");
+            }
+            Some(info)
+        })
+        .collect()
+}
+
+fn model_info(id: &Value, label: &Value) -> Option<CliModelInfo> {
+    let id = id.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let label = label.as_str().map(str::trim).filter(|s| !s.is_empty());
+    Some(CliModelInfo {
+        id: id.to_string(),
+        label: label.unwrap_or(id).to_string(),
+    })
+}
+
+fn require_models(cli_label: &str, models: Vec<CliModelInfo>) -> Result<Vec<CliModelInfo>> {
+    if models.is_empty() {
+        return Err(anyhow!(
+            "{cli_label} 未返回模型列表，可能是版本过旧，请升级后重试或手动填写模型 ID"
+        ));
+    }
+    Ok(models)
+}
+
+pub async fn list_claude_models(configured_path: &str, proxy: &str) -> Result<Vec<CliModelInfo>> {
+    let bin = resolve_cli_binary(configured_path, "claude")
+        .ok_or_else(|| format_cli_missing_error(CLAUDE_LABEL, configured_path))?;
+    let mut cmd = configure_command(&bin, proxy);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]);
+    let request = Some(CLAUDE_INIT_REQUEST);
+    let stdout = run_cli_query(CLAUDE_LABEL, CLAUDE_LOGIN_HINT, &bin, cmd, request).await?;
+    require_models(CLAUDE_LABEL, parse_claude_models(&stdout))
+}
+
+pub async fn list_codex_models(configured_path: &str, proxy: &str) -> Result<Vec<CliModelInfo>> {
+    let bin = resolve_cli_binary(configured_path, "codex")
+        .ok_or_else(|| format_cli_missing_error(CODEX_LABEL, configured_path))?;
+    let mut cmd = configure_command(&bin, proxy);
+    cmd.args(["debug", "models"]);
+    let stdout = run_cli_query(CODEX_LABEL, CODEX_LOGIN_HINT, &bin, cmd, None).await?;
+    require_models(CODEX_LABEL, parse_codex_models(&stdout))
+}
+
 async fn check_cli_version(
     bin: &Path,
     cli_label: &str,
@@ -654,6 +750,40 @@ pub async fn stream_solve_codex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(models: &[CliModelInfo]) -> Vec<&str> {
+        models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn parse_claude_models_reads_the_initialize_reply() {
+        let out = r#"{"type":"system","subtype":"hook_started"}
+{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"commands":[],"models":[{"value":"default","displayName":"Default (recommended)"},{"value":"opus","displayName":"Opus 5.6"},{"value":"claude-opus-5-5"}]}}}
+"#;
+        let models = parse_claude_models(out);
+        assert_eq!(ids(&models), ["opus", "claude-opus-5-5"]);
+        assert_eq!(models[0].label, "Opus 5.6");
+        assert_eq!(models[1].label, "claude-opus-5-5");
+
+        let refused = r#"{"type":"control_response","response":{"subtype":"error","error":"x"}}"#;
+        assert!(parse_claude_models(refused).is_empty());
+        assert!(parse_claude_models("not json").is_empty());
+    }
+
+    #[test]
+    fn parse_codex_models_sorts_and_skips_hidden_ones() {
+        let out = r#"{"models":[
+            {"slug":"gpt-b","display_name":"GPT-B","visibility":"list","priority":2,"input_modalities":["text"]},
+            {"slug":"gpt-review","display_name":"Review","visibility":"hide","priority":0},
+            {"slug":"gpt-a","display_name":"GPT-A","visibility":"list","priority":1,"input_modalities":["text","image"]}
+        ]}"#;
+        let models = parse_codex_models(out);
+        assert_eq!(ids(&models), ["gpt-a", "gpt-b"]);
+        assert_eq!(models[0].label, "GPT-A");
+        assert_eq!(models[1].label, "GPT-B（不支持识图）");
+        assert!(parse_codex_models("").is_empty());
+        assert!(parse_codex_models("{}").is_empty());
+    }
 
     #[test]
     fn parse_claude_stream_events_handles_text_thinking_and_result() {
@@ -1086,6 +1216,36 @@ echo '{"type":"turn.completed"}'"###,
             );
             assert!(args.contains("[--no-session-persistence]"), "{args}");
             assert!(!args.contains("allowedTools"), "{args}");
+        }
+
+        #[tokio::test]
+        async fn claude_models_are_listed_without_sending_a_prompt() {
+            // Only answers when the initialize request is all that arrives on stdin.
+            let (_dir, script) = make_mock_script(
+                "claude_models",
+                r#"input=$(cat)
+[ "$(printf '%s\n' "$input" | wc -l)" = 1 ] || exit 1
+case "$input" in *'"subtype":"initialize"'*) ;; *) exit 1 ;; esac
+echo '{"type":"control_response","response":{"response":{"models":[{"value":"sonnet","displayName":"Sonnet"}]}}}'"#,
+            );
+            let models = list_claude_models(&script.to_string_lossy(), "")
+                .await
+                .unwrap();
+            assert_eq!(ids(&models), ["sonnet"]);
+        }
+
+        #[tokio::test]
+        async fn codex_without_a_model_catalog_asks_for_an_upgrade() {
+            let (_dir, script) = make_mock_script(
+                "codex_old",
+                r#"[ "$*" = "debug models" ] || exit 0
+echo "error: unrecognized subcommand 'models'" >&2
+exit 2"#,
+            );
+            let err = list_codex_models(&script.to_string_lossy(), "")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("版本过旧"), "{err}");
         }
 
         #[cfg(target_os = "linux")]

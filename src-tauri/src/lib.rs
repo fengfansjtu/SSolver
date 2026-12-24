@@ -1273,16 +1273,21 @@ async fn test_api_connection(config: AppConfig) -> Result<String, String> {
     res.map_err(|e| format!("{e:#}"))
 }
 
+/// Asks a local CLI which models it offers, using the path and proxy as currently entered in the
+/// settings (saved or not).
 #[tauri::command]
-async fn list_agy_models(
-    agy_cli_path: Option<String>,
-    agy_proxy: Option<String>,
-) -> Result<Vec<agy::AgyModelInfo>, String> {
-    let path = agy_cli_path.unwrap_or_else(|| "agy".to_string());
-    let proxy = agy_proxy.unwrap_or_default();
-    agy::list_agy_models(&path, &proxy)
-        .await
-        .map_err(|e| format!("{e:#}"))
+async fn list_cli_models(
+    provider: String,
+    cli_path: String,
+    proxy: String,
+) -> Result<Vec<cli_process::CliModelInfo>, String> {
+    let res = match provider.as_str() {
+        "agy_cli" => agy::list_agy_models(&cli_path, &proxy).await,
+        "claude_cli" => cli_providers::list_claude_models(&cli_path, &proxy).await,
+        "codex_cli" => cli_providers::list_codex_models(&cli_path, &proxy).await,
+        other => return Err(format!("后端 {other} 不支持获取模型列表")),
+    };
+    res.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1422,7 +1427,7 @@ pub fn run() {
             stop_generation,
             clear_session,
             test_api_connection,
-            list_agy_models,
+            list_cli_models,
             switch_provider,
             hide_window,
             quit_app,
