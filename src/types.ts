@@ -44,7 +44,8 @@ export interface SessionInfo {
   global_shortcut_supported: boolean;
   registered_hotkeys: string[];
   hotkey_warnings: string[];
-  http_port: number;
+  /** Port the local HTTP API listens on right now; null if it could not be opened. */
+  http_port: number | null;
   config_path: string;
   has_env_api_key: boolean;
   config_warning: string | null;

@@ -47,7 +47,7 @@ Press a global hotkey and SSolver hides its overlay, captures the current screen
 | `Alt+Shift+H` | **Show / hide** | Shows or hides the overlay (`Esc` also hides it while it has focus) |
 | `Alt+Shift+T` | **Click-through** | Turns click-through on or off: while it is on, the overlay is display-only, and clicks and scrolling go to the window below |
 
-> While click-through is on, the overlay cannot be clicked or dragged. Turn it off with `Alt+Shift+T` or the `/click-through` HTTP endpoint. You can also turn it on with "Click-through" (穿透) in the title bar or in the settings; the state is saved in the configuration.
+> While click-through is on, the overlay cannot be clicked or dragged. Turn it off with `Alt+Shift+T`, the tray menu or the `/click-through` HTTP endpoint. You can also turn it on with "Click-through" (穿透) in the title bar or in the settings; the state is saved in the configuration.
 
 ### System shortcuts on Linux Wayland
 

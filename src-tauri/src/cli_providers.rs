@@ -1,8 +1,8 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::{
     configure_command, decode_output, format_cli_missing_error, normalize_proxy_url,
-    resolve_cli_binary, run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo,
-    CliRun, CliStream, CliTimeouts, LineAction,
+    resolve_cli_binary, run_cli_query, run_streaming_cli, write_temp_screenshots, BlockStream,
+    CliModelInfo, CliRun, CliStream, CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
@@ -19,44 +19,6 @@ const CLAUDE_LABEL: &str = "Claude Code CLI";
 const CLAUDE_LOGIN_HINT: &str = "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY";
 const CODEX_LABEL: &str = "Codex CLI";
 const CODEX_LOGIN_HINT: &str = "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY";
-
-/// Text of one kind (answer or thinking) as it is forwarded to the UI. Agent CLIs often send
-/// several messages per run ("let me read the screenshot", then the answer); without a blank line
-/// between them the second one's leading `## ` would no longer start a line.
-#[derive(Default)]
-struct BlockStream {
-    /// Newlines at the end of the forwarded text; None while nothing was forwarded.
-    trailing_newlines: Option<usize>,
-    at_boundary: bool,
-}
-
-impl BlockStream {
-    fn started(&self) -> bool {
-        self.trailing_newlines.is_some()
-    }
-
-    /// The next text belongs to a new message.
-    fn start_block(&mut self) {
-        self.at_boundary = self.started();
-    }
-
-    /// Returns `text` with the separator it needs in front.
-    fn push(&mut self, text: &str) -> String {
-        let before = self.trailing_newlines.unwrap_or(0);
-        let mut out = String::new();
-        if std::mem::take(&mut self.at_boundary) {
-            out.push_str(&"\n".repeat(2usize.saturating_sub(before)));
-        }
-        out.push_str(text);
-        let trailing = out.len() - out.trim_end_matches('\n').len();
-        self.trailing_newlines = Some(if trailing == out.len() {
-            before + trailing
-        } else {
-            trailing
-        });
-        out
-    }
-}
 
 pub fn build_claude_prompt(
     cfg: &AppConfig,
@@ -927,19 +889,6 @@ mod tests {
             parse_claude_stream_line(line),
             Some(ClaudeStreamEvent::Error("boom".to_string()))
         );
-    }
-
-    #[test]
-    fn block_stream_only_adds_the_missing_newlines() {
-        let mut block = BlockStream::default();
-        block.start_block();
-        assert_eq!(block.push("a\n"), "a\n");
-        block.start_block();
-        assert_eq!(block.push("b"), "\nb");
-        assert_eq!(block.push("\n"), "\n");
-        assert_eq!(block.push("\n"), "\n");
-        block.start_block();
-        assert_eq!(block.push("c"), "c");
     }
 
     #[test]

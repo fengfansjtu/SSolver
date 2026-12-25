@@ -101,6 +101,13 @@ impl AppConfig {
         true
     }
 
+    /// Replaces port 0, with which the HTTP API would be at a different port after every start.
+    pub fn ensure_http_port(&mut self) {
+        if self.http_port == 0 {
+            self.http_port = Self::default().http_port;
+        }
+    }
+
     pub fn clamped_opacity(&self) -> f32 {
         self.window_opacity.clamp(0.15, 1.0)
     }
@@ -130,7 +137,9 @@ pub struct SessionInfo {
     pub global_shortcut_supported: bool,
     pub registered_hotkeys: Vec<String>,
     pub hotkey_warnings: Vec<String>,
-    pub http_port: u16,
+    /// Port the local HTTP API listens on, which is not the configured one until a restart; None if
+    /// it could not be opened.
+    pub http_port: Option<u16>,
     pub config_path: String,
     pub has_env_api_key: bool,
     /// Set when the config file could not be read or parsed at startup.
@@ -582,6 +591,20 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_zero_is_replaced() {
+        let port_after = |http_port| {
+            let mut cfg = AppConfig {
+                http_port,
+                ..AppConfig::default()
+            };
+            cfg.ensure_http_port();
+            cfg.http_port
+        };
+        assert_eq!(port_after(0), 18765);
+        assert_eq!(port_after(20000), 20000);
     }
 
     #[test]

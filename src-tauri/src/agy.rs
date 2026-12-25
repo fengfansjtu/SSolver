@@ -1,8 +1,8 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::{
     configure_command, format_cli_missing_error, normalize_proxy_url, resolve_cli_binary,
-    run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo, CliRun, CliStream,
-    CliTimeouts, LineAction,
+    run_cli_query, run_streaming_cli, write_temp_screenshots, BlockStream, CliModelInfo, CliRun,
+    CliStream, CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::{write_private, AppConfig};
@@ -17,7 +17,11 @@ const AGY_LOGIN_HINT: &str = "请先在终端运行 `agy login` 完成认证";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStreamEvent {
-    Delta(String),
+    Delta {
+        /// Every message and every tool call of a run is a step of its own.
+        step: Option<u64>,
+        text: String,
+    },
     Done(Option<String>),
     Error(String),
 }
@@ -85,7 +89,10 @@ pub fn parse_agy_stream_line(raw_line: &str) -> Option<AgyStreamEvent> {
             if delta.is_empty() {
                 None
             } else {
-                Some(AgyStreamEvent::Delta(delta.to_string()))
+                Some(AgyStreamEvent::Delta {
+                    step: su.get("step_index").and_then(Value::as_u64),
+                    text: delta.to_string(),
+                })
             }
         }
         "result" => {
@@ -168,7 +175,8 @@ pub fn build_agy_prompt(
 
 #[derive(Default)]
 struct AgyStreamState {
-    answered: bool,
+    content: BlockStream,
+    step: Option<u64>,
 }
 
 impl CliStream for AgyStreamState {
@@ -178,15 +186,17 @@ impl CliStream for AgyStreamState {
         on_delta: &mut impl FnMut(DeltaKind, String),
     ) -> LineAction {
         match parse_agy_stream_line(line) {
-            Some(AgyStreamEvent::Delta(delta)) => {
-                self.answered = true;
-                on_delta(DeltaKind::Content, delta);
+            Some(AgyStreamEvent::Delta { step, text }) => {
+                if step != self.step {
+                    self.step = step;
+                    self.content.start_block();
+                }
+                on_delta(DeltaKind::Content, self.content.push(&text));
                 LineAction::Continue
             }
             Some(AgyStreamEvent::Done(fallback)) => {
-                if let Some(text) = fallback.filter(|_| !self.answered) {
-                    self.answered = true;
-                    on_delta(DeltaKind::Content, text);
+                if let Some(text) = fallback.filter(|_| !self.answered()) {
+                    on_delta(DeltaKind::Content, self.content.push(&text));
                 }
                 LineAction::Done
             }
@@ -196,7 +206,7 @@ impl CliStream for AgyStreamState {
     }
 
     fn answered(&self) -> bool {
-        self.answered
+        self.content.started()
     }
 }
 
@@ -297,6 +307,24 @@ mod tests {
     }
 
     #[test]
+    fn a_message_after_a_tool_call_starts_a_new_paragraph() {
+        // As recorded from agy 1.6.4, less the fields that are not used.
+        let lines = [
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"我先读取"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"题目\n"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+            r###"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"## 1"}}"###,
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":". 答案"}}"#,
+        ];
+        let mut state = AgyStreamState::default();
+        let mut out = String::new();
+        for line in lines {
+            state.handle_line(line, &mut |_, text| out.push_str(&text));
+        }
+        assert_eq!(out, "我先读取题目\n\n## 1. 答案");
+    }
+
+    #[test]
     fn parse_agy_stream_line_parses_deltas_and_results() {
         let init = r#"{"event":"init","conversation_id":"abc","init":{"cwd":"/tmp"}}"#;
         assert_eq!(parse_agy_stream_line(init), None);
@@ -307,7 +335,10 @@ mod tests {
         let delta = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"答案：C"}}"#;
         assert_eq!(
             parse_agy_stream_line(delta),
-            Some(AgyStreamEvent::Delta("答案：C".into()))
+            Some(AgyStreamEvent::Delta {
+                step: Some(3),
+                text: "答案：C".into()
+            })
         );
 
         let ok_res = r#"{"event":"result","result":{"status":"SUCCESS","response":"答案：C\n"}}"#;

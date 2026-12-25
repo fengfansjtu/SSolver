@@ -236,6 +236,8 @@ pub struct AppState {
     /// False while an unreadable config file must not be overwritten by implicit saves.
     pub config_persist: AtomicBool,
     /// Set when the local HTTP API could not be started, shown in the UI.
+    /// Port the local HTTP API listens on; None if it could not be opened, see `http_warning`.
+    pub http_port: Option<u16>,
     pub http_warning: Option<String>,
     pub auto_height: std::sync::Mutex<AutoHeight>,
     /// True when Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeded on the overlay.
@@ -578,6 +580,15 @@ fn is_current_request(state: &AppState, id: u64) -> bool {
     state.request_counter.load(Ordering::SeqCst) == id
 }
 
+fn port_change_warning(listening: Option<u16>, configured: u16) -> Option<String> {
+    let current = listening.filter(|port| *port != configured)?;
+    Some(format!(
+        "HTTP 端口已改为 {configured}，重启 SSolver 后生效；在此之前接口仍在端口 {current}"
+    ))
+}
+
+/// Meant for a system shortcut, which has to go on working after a restart: hence the configured
+/// port, even while the API still listens on another one.
 fn wayland_hint(cfg: &AppConfig) -> String {
     format!(
         "curl -s \"http://127.0.0.1:{}/solve?token={}\"",
@@ -973,6 +984,7 @@ async fn save_config_cmd(
 ) -> Result<SessionInfo, String> {
     config.window_opacity = config.clamped_opacity();
     config.ensure_http_token();
+    config.ensure_http_port();
     // An explicit save is the user's decision, so it is written even if the original file could
     // not be read at startup; afterwards normal saving resumes.
     state.config_persist.store(true, Ordering::SeqCst);
@@ -1048,6 +1060,7 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
     let registered = state.registered_hotkeys.read().await.clone();
     let mut warnings = state.hotkey_warnings.read().await.clone();
     warnings.extend(state.http_warning.clone());
+    warnings.extend(port_change_warning(state.http_port, cfg.http_port));
     let has_env = !std::env::var("OPENAI_API_KEY")
         .unwrap_or_default()
         .trim()
@@ -1070,7 +1083,7 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
         desktop: detect_desktop_env(),
         registered_hotkeys: registered,
         hotkey_warnings: warnings,
-        http_port: cfg.http_port,
+        http_port: state.http_port,
         config_path: config_file_path().to_string_lossy().to_string(),
         has_env_api_key: has_env,
         config_warning: state.config_warning.lock().ok().and_then(|w| w.clone()),
@@ -1389,6 +1402,7 @@ pub fn run() {
             config_warning.as_deref().unwrap_or_default()
         );
     }
+    initial_config.ensure_http_port();
     if initial_config.ensure_http_token() && config_persist {
         if let Err(e) = save_config(&initial_config) {
             eprintln!("[SSolver] Failed to persist generated HTTP token: {e:#}");
@@ -1413,6 +1427,7 @@ pub fn run() {
         last_position: std::sync::Mutex::new(None),
         config_warning: std::sync::Mutex::new(config_warning),
         config_persist: AtomicBool::new(config_persist),
+        http_port: http_listener.is_some().then_some(initial_config.http_port),
         http_warning,
         auto_height: std::sync::Mutex::new(AutoHeight::default()),
         capture_excluded: Arc::new(AtomicBool::new(false)),
@@ -1520,6 +1535,15 @@ mod tests {
 
     fn mock_shot(label: &str) -> Vec<CapturedImage> {
         vec![CapturedImage::for_test(label)]
+    }
+
+    #[test]
+    fn a_changed_port_is_announced_until_the_restart() {
+        assert_eq!(port_change_warning(Some(18765), 18765), None);
+        let msg = port_change_warning(Some(18765), 20000).unwrap();
+        assert!(msg.contains("18765") && msg.contains("20000"));
+        // Not listening at all is what `http_warning` is about.
+        assert_eq!(port_change_warning(None, 20000), None);
     }
 
     #[test]

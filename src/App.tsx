@@ -2,8 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isLocalEndpoint } from "./endpoint";
 import { renderMarkdown } from "./markdown";
 import { RequestGate } from "./requestGate";
+import {
+  CLI_TIMEOUT_BOUNDS,
+  HTTP_PORT_BOUNDS,
+  normalizeSettings,
+  withinBounds,
+  type Bounds,
+} from "./settings";
 import {
   FALLBACK_CLI_MODELS,
   SUPPORTED_LANGUAGES,
@@ -333,32 +341,38 @@ function CliModelField({
   );
 }
 
-/** Bounds of `cli_timeout_secs`, as enforced by the backend. */
-const CLI_TIMEOUT_MIN = 60;
-const CLI_TIMEOUT_MAX = 3600;
-
-function CliTimeoutField({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+/** Input for a whole number. While typing it may be empty (0) or out of bounds; leaving it puts that
+ *  right, with `emptyValue` for an empty one. */
+function NumberField({
+  label,
+  hint,
+  bounds,
+  step,
+  value,
+  emptyValue,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  bounds: Bounds;
+  step?: number;
+  value: number;
+  emptyValue: number;
+  onChange: (value: number) => void;
+}) {
   return (
     <div className="form-group">
-      <label>本机 CLI 超时（秒）</label>
+      <label>{label}</label>
       <input
         type="number"
-        min={CLI_TIMEOUT_MIN}
-        max={CLI_TIMEOUT_MAX}
-        step={60}
+        min={bounds.min}
+        max={bounds.max}
+        step={step}
         value={value || ""}
         onChange={(e) => onChange(Math.max(0, Math.round(Number(e.target.value))))}
-        onBlur={() =>
-          onChange(
-            value
-              ? Math.min(CLI_TIMEOUT_MAX, Math.max(CLI_TIMEOUT_MIN, value))
-              : DEFAULT_CONFIG.cli_timeout_secs,
-          )
-        }
+        onBlur={() => onChange(withinBounds(value, bounds, emptyValue))}
       />
-      <span className="field-hint">
-        单次解答的最长耗时（{CLI_TIMEOUT_MIN}–{CLI_TIMEOUT_MAX}）；连续一半时间没有任何输出也会终止。
-      </span>
+      {hint && <span className="field-hint">{hint}</span>}
     </div>
   );
 }
@@ -764,12 +778,12 @@ export default function App() {
 
   const handleSaveSettings = async () => {
     setErrorMsg(null);
+    const settings = normalizeSettings(draftConfig, config);
+    setDraftConfig(settings);
     try {
-      const updatedInfo = await invoke<SessionInfo>("save_config_cmd", {
-        config: draftConfig,
-      });
-      lastSavedOpacityRef.current = Math.round(draftConfig.window_opacity * 100) / 100;
-      setConfig(draftConfig);
+      const updatedInfo = await invoke<SessionInfo>("save_config_cmd", { config: settings });
+      lastSavedOpacityRef.current = Math.round(settings.window_opacity * 100) / 100;
+      setConfig(settings);
       setSessionInfo(updatedInfo);
       setShowSettings(false);
     } catch (err) {
@@ -782,7 +796,7 @@ export default function App() {
     setTestResult(null);
     try {
       const msg = await invoke<string>("test_api_connection", {
-        config: draftConfig,
+        config: normalizeSettings(draftConfig, config),
       });
       setTestResult({ ok: true, msg });
     } catch (err) {
@@ -879,17 +893,21 @@ export default function App() {
     config.provider === "openai" &&
     !config.api_key.trim() &&
     !sessionInfo?.has_env_api_key &&
-    !config.api_base_url.includes("127.0.0.1") &&
-    !config.api_base_url.includes("localhost");
+    !isLocalEndpoint(config.api_base_url);
 
   const isBusy = solveState === "capturing" || solveState === "streaming";
 
+  // On Wayland a hotkey can be registered and still not work: only X11 programs pass it on.
   const clickThroughHotkeyActive =
     !!config.hotkey_click_through.trim() &&
-    !!sessionInfo?.registered_hotkeys.some((h) => h.startsWith("鼠标穿透:"));
-  const clickThroughExitHint = clickThroughHotkeyActive
-    ? `按 ${config.hotkey_click_through} 关闭`
-    : `运行 curl "http://127.0.0.1:${config.http_port}/click-through?token=${config.http_token}" 关闭`;
+    !!sessionInfo?.global_shortcut_supported &&
+    sessionInfo.registered_hotkeys.some((h) => h.startsWith("鼠标穿透:"));
+  let clickThroughExitHint = "可在托盘菜单中关闭";
+  if (clickThroughHotkeyActive) {
+    clickThroughExitHint = `按 ${config.hotkey_click_through} 关闭`;
+  } else if (sessionInfo?.http_port) {
+    clickThroughExitHint = `可在托盘菜单中关闭，或运行 curl "http://127.0.0.1:${sessionInfo.http_port}/click-through?token=${config.http_token}"`;
+  }
 
   const activeOpacity = showSettings
     ? draftConfig.window_opacity
@@ -1191,8 +1209,13 @@ export default function App() {
                       onChange={(proxy) => setDraftConfig({ ...draftConfig, [meta.proxyField]: proxy })}
                     />
 
-                    <CliTimeoutField
+                    <NumberField
+                      label="本机 CLI 超时（秒）"
+                      hint={`单次解答的最长耗时（${CLI_TIMEOUT_BOUNDS.min}–${CLI_TIMEOUT_BOUNDS.max}）；连续一半时间没有任何输出也会终止。`}
+                      bounds={CLI_TIMEOUT_BOUNDS}
+                      step={60}
                       value={draftConfig.cli_timeout_secs}
+                      emptyValue={config.cli_timeout_secs}
                       onChange={(secs) => setDraftConfig({ ...draftConfig, cli_timeout_secs: secs })}
                     />
 
@@ -1323,19 +1346,13 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="form-group">
-                <label>本地 HTTP 端口 (Wayland/CLI 触发)</label>
-                <input
-                  type="number"
-                  value={draftConfig.http_port}
-                  onChange={(e) =>
-                    setDraftConfig({
-                      ...draftConfig,
-                      http_port: Number(e.target.value) || 18765,
-                    })
-                  }
-                />
-              </div>
+              <NumberField
+                label="本地 HTTP 端口 (Wayland/CLI 触发)"
+                bounds={HTTP_PORT_BOUNDS}
+                value={draftConfig.http_port}
+                emptyValue={config.http_port}
+                onChange={(port) => setDraftConfig({ ...draftConfig, http_port: port })}
+              />
             </div>
 
             <div className="form-row">
@@ -1508,7 +1525,7 @@ export default function App() {
               </div>
               {(["solve", "append", "toggle", "click-through"] as const).map((action) => (
                 <code key={action} style={{ display: "block" }}>
-                  curl -s "http://127.0.0.1:{draftConfig.http_port}/{action}?token=
+                  curl -s "http://127.0.0.1:{draftConfig.http_port || config.http_port}/{action}?token=
                   {draftConfig.http_token}"
                 </code>
               ))}

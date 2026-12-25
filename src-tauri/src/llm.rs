@@ -5,6 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -125,7 +126,12 @@ async fn post_chat(
             }
             _ => {
                 let preview: String = body.chars().take(400).collect();
-                return Err(anyhow!("模型接口返回错误 HTTP {status}: {preview}"));
+                let what = if status == reqwest::StatusCode::UNAUTHORIZED {
+                    "鉴权失败"
+                } else {
+                    "模型接口返回错误"
+                };
+                return Err(anyhow!("{what} HTTP {status}: {preview}"));
             }
         }
     }
@@ -669,8 +675,9 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     let api_key = cfg.resolved_api_key();
     let client = http_client(cfg)?;
 
-    // Only a first look: some services (OpenRouter) list their models for any key, or none, so
-    // the test passes only once the model itself has answered.
+    // Only a first look, and no reason to fail: some services (OpenRouter) list their models for
+    // any key, or none, others do not list them at all or not for a key that is limited to chat.
+    // What counts is whether the model itself answers.
     let mut model_count = None;
     let models_url = build_models_url(base_url);
     let mut req = client.get(&models_url).timeout(TEST_TIMEOUT);
@@ -679,17 +686,9 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     }
 
     if let Ok(resp) = req.send().await {
-        let status = resp.status();
-        if status.is_success() {
+        if resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
             model_count = validate_models_json(&text);
-        } else if status.as_u16() == 401 || status.as_u16() == 403 {
-            // Some OpenAI-compatible relays disallow GET /models (404/405) or return HTML; fall back to chat/completions probe
-            let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "鉴权失败 HTTP {status}: {}",
-                text.chars().take(200).collect::<String>()
-            ));
         }
     }
 
@@ -720,9 +719,23 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     Ok(format!("连接成功，模型 {model} 可响应{count_note}"))
 }
 
+/// Whether the service runs on this machine: it then needs no API key, and no proxy could reach it.
+/// `src/endpoint.ts` has to agree.
 fn is_local_endpoint(base_url: &str) -> bool {
-    let lower = base_url.to_lowercase();
-    lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("0.0.0.0")
+    let base_url = base_url.trim();
+    let parsed = if base_url.contains("://") {
+        reqwest::Url::parse(base_url)
+    } else {
+        reqwest::Url::parse(&format!("http://{base_url}"))
+    };
+    let Ok(url) = parsed else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => host == "localhost" || host.ends_with(".localhost"),
+    }
 }
 
 #[cfg(test)]
@@ -1032,6 +1045,62 @@ mod tests {
         test(vec![(404, ""), (400, no_max_tokens), (200, STREAMED_OK)])
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_test_accepts_a_key_that_may_not_list_models() {
+        let test = |responses| async {
+            let cfg = AppConfig {
+                api_base_url: serve(responses).await.0,
+                api_key: "sk-fake".into(),
+                model: "a".into(),
+                ..AppConfig::default()
+            };
+            test_connection(&cfg).await
+        };
+        let missing_scope = r#"{"error":{"message":"Missing scopes: api.model.read"}}"#;
+        for status in [401, 403] {
+            test(vec![(status, missing_scope), (200, PROBE_OK)])
+                .await
+                .unwrap();
+        }
+
+        let bad_key = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+        let err = test(vec![(401, bad_key), (401, bad_key)])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("鉴权失败") && err.contains("Incorrect API key"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn local_endpoints_are_recognized_by_host() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://LocalHost/v1",
+            "http://api.localhost:3000/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.1.2.3/v1",
+            "http://0.0.0.0:8000/v1",
+            "http://[::1]:11434/v1",
+            " localhost:11434/v1 ",
+        ] {
+            assert!(is_local_endpoint(url), "{url}");
+        }
+        for url in [
+            "https://localhost.example.com/v1",
+            "https://127.0.0.1.example.com/v1",
+            "https://notlocalhost/v1",
+            "https://api.example.com/localhost/v1",
+            "https://api.example.com/v1?via=127.0.0.1",
+            "http://192.168.1.10:8000/v1",
+            "",
+        ] {
+            assert!(!is_local_endpoint(url), "{url}");
+        }
     }
 
     #[tokio::test]

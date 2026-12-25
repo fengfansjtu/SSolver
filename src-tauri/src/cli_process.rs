@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::Serialize;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,30 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinSet;
 
-fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Some(s) = p.to_str() {
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-
+/// Makes the path independent of the working directory. Links are kept as they are: the shims of
+/// Volta and mise all point to one program, which goes by the name it is called with.
 fn absolutize_file(p: &Path) -> PathBuf {
-    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(p))
-                .unwrap_or_else(|_| p.to_path_buf())
-        }
-    });
-    strip_windows_verbatim_prefix(abs)
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 #[cfg(target_os = "windows")]
@@ -80,8 +61,72 @@ fn resolve_candidate_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn find_executable_in_dir(dir: &Path, candidate: &str) -> Option<PathBuf> {
-    resolve_candidate_path(&dir.join(candidate))
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
+}
+
+/// Like a shell, goes on searching when a file of that name cannot be executed.
+fn find_executable(dirs: &[PathBuf], candidate: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| resolve_candidate_path(&dir.join(candidate)))
+        .find(|path| is_executable(path))
+}
+
+/// Where CLIs are installed without being on the `PATH` of a program started from the desktop,
+/// which does not read the startup files of the shell.
+fn fallback_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(app_data).join("npm"));
+    }
+    dirs.push(home.join(".local").join("bin"));
+    #[cfg(unix)]
+    {
+        dirs.extend(
+            [
+                ".npm-global/bin",
+                ".volta/bin",
+                ".local/share/mise/shims",
+                ".bun/bin",
+                ".cargo/bin",
+            ]
+            .map(|dir| home.join(dir)),
+        );
+        dirs.extend(node_version_dirs(&home.join(".nvm/versions/node"), "bin"));
+        dirs.extend(node_version_dirs(
+            &home.join(".local/share/fnm/node-versions"),
+            "installation/bin",
+        ));
+        dirs.push("/usr/local/bin".into());
+    }
+    dirs
+}
+
+/// The `bin` directory of every Node version (`v22.12.0`) below `root`, newest version first.
+#[cfg(unix)]
+fn node_version_dirs(root: &Path, bin: &str) -> Vec<PathBuf> {
+    let mut versions: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let numbers = name.to_str()?.strip_prefix('v')?.split('.');
+            let version = numbers.map(|n| n.parse().ok()).collect::<Option<_>>()?;
+            Some((version, entry.path().join(bin)))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.cmp(a));
+    versions.into_iter().map(|(_, dir)| dir).collect()
 }
 
 /// Resolves a CLI executable path from user config, `PATH`, or common user-local install dirs,
@@ -94,43 +139,13 @@ pub(crate) fn resolve_cli_binary(configured: &str, default_name: &str) -> Option
         return resolve_candidate_path(Path::new(candidate));
     }
 
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            if let Some(found) = find_executable_in_dir(&dir, candidate) {
-                return Some(found);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(app_data) = std::env::var_os("APPDATA") {
-            let npm_dir = PathBuf::from(app_data).join("npm");
-            if let Some(found) = find_executable_in_dir(&npm_dir, candidate) {
-                return Some(found);
-            }
-        }
-        if let Some(home) = dirs::home_dir() {
-            let local_bin = home.join(".local").join("bin");
-            if let Some(found) = find_executable_in_dir(&local_bin, candidate) {
-                return Some(found);
-            }
-        }
-    }
-
-    #[cfg(unix)]
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
-        for dir in [
-            home.join(".local").join("bin"),
-            home.join(".npm-global").join("bin"),
-        ] {
-            if let Some(found) = find_executable_in_dir(&dir, candidate) {
-                return Some(found);
-            }
-        }
+        dirs.extend(fallback_dirs(&home));
     }
-
-    None
+    find_executable(&dirs, candidate)
 }
 
 /// Decodes a `data:image/...;base64,...` URL into raw bytes.
@@ -176,9 +191,23 @@ fn merged_no_proxy(existing: Option<&str>) -> String {
     items.join(",")
 }
 
+/// `PATH` for a CLI that is not itself on it: with its own directory in front, because that is where
+/// a CLI installed by npm has the `node` it runs on. None if `PATH` can stay as it is.
+fn path_for_cli(bin: &Path, path: &OsStr) -> Option<OsString> {
+    let own_dir = bin.parent()?;
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if dirs.iter().any(|dir| dir == own_dir) {
+        return None;
+    }
+    dirs.insert(0, own_dir.to_path_buf());
+    std::env::join_paths(dirs).ok()
+}
+
 pub(crate) fn configure_command(bin: &Path, proxy: &str) -> Command {
-    #[allow(unused_mut)]
     let mut cmd = Command::new(bin);
+    if let Some(path) = std::env::var_os("PATH").and_then(|path| path_for_cli(bin, &path)) {
+        cmd.env("PATH", path);
+    }
     if let Some(proxy_url) = normalize_proxy_url(proxy) {
         for key in [
             "HTTP_PROXY",
@@ -202,6 +231,44 @@ pub(crate) fn configure_command(bin: &Path, proxy: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Text of one kind (answer or thinking) as it is forwarded to the UI. Agent CLIs often send
+/// several messages per run ("let me read the screenshot", then the answer); without a blank line
+/// between them the second one's leading `## ` would no longer start a line.
+#[derive(Default)]
+pub(crate) struct BlockStream {
+    /// Newlines at the end of the forwarded text; None while nothing was forwarded.
+    trailing_newlines: Option<usize>,
+    at_boundary: bool,
+}
+
+impl BlockStream {
+    pub(crate) fn started(&self) -> bool {
+        self.trailing_newlines.is_some()
+    }
+
+    /// The next text belongs to a new message.
+    pub(crate) fn start_block(&mut self) {
+        self.at_boundary = self.started();
+    }
+
+    /// Returns `text` with the separator it needs in front.
+    pub(crate) fn push(&mut self, text: &str) -> String {
+        let before = self.trailing_newlines.unwrap_or(0);
+        let mut out = String::new();
+        if std::mem::take(&mut self.at_boundary) {
+            out.push_str(&"\n".repeat(2usize.saturating_sub(before)));
+        }
+        out.push_str(text);
+        let trailing = out.len() - out.trim_end_matches('\n').len();
+        self.trailing_newlines = Some(if trailing == out.len() {
+            before + trailing
+        } else {
+            trailing
+        });
+        out
+    }
 }
 
 /// Decodes what a program printed, line by line: the CLIs write UTF-8, but on Windows `cmd.exe` and
@@ -797,18 +864,22 @@ pub(crate) mod mock {
             crate::config::generate_token()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("source.txt");
-        std::fs::write(&source, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        let script = dir.join("mock_cli.sh");
+        install_script(&script, &format!("#!/usr/bin/env bash\n{body}\n"));
+        (ScriptDir(dir), script)
+    }
+
+    pub(crate) fn install_script(script: &Path, text: &str) {
+        let source = script.with_extension("source.txt");
+        std::fs::write(&source, text).unwrap();
         // Let another process write the executable: a write handle opened here can leak into a
         // child that a parallel test forks, and running the script then fails with ETXTBSY.
-        let script = dir.join("mock_cli.sh");
         let installed = std::process::Command::new("install")
             .args(["-m", "755"])
-            .args([&source, &script])
+            .args([source.as_path(), script])
             .status()
             .unwrap();
         assert!(installed.success());
-        (ScriptDir(dir), script)
     }
 
     pub(crate) fn sample_shots() -> Vec<CapturedImage> {
@@ -854,6 +925,19 @@ mod tests {
     }
 
     #[test]
+    fn block_stream_only_adds_the_missing_newlines() {
+        let mut block = BlockStream::default();
+        block.start_block();
+        assert_eq!(block.push("a\n"), "a\n");
+        block.start_block();
+        assert_eq!(block.push("b"), "\nb");
+        assert_eq!(block.push("\n"), "\n");
+        assert_eq!(block.push("\n"), "\n");
+        block.start_block();
+        assert_eq!(block.push("c"), "c");
+    }
+
+    #[test]
     fn undecodable_lines_do_not_affect_the_others() {
         // "不是" in GBK, as `cmd.exe` prints it on a Chinese Windows, between UTF-8 lines.
         let text = decode_output(b"first\nagy \xb2\xbb\xca\xc7\n\xe7\xad\x94\xe6\xa1\x88");
@@ -889,6 +973,60 @@ mod tests {
         assert_eq!(secs(1200), (600, 1200));
         assert_eq!(secs(0), (30, 60));
         assert_eq!(secs(u32::MAX), (1800, 3600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_cannot_be_executed_are_skipped() {
+        let (dir, script) = mock::make_mock_script("skip", "exit 0");
+        let [first, second] = ["first", "second"].map(|name| dir.0.join(name));
+        for d in [&first, &second] {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(first.join("codex"), "a text file").unwrap();
+        assert_eq!(find_executable(std::slice::from_ref(&first), "codex"), None);
+        std::fs::copy(&script, second.join("codex")).unwrap();
+        let found = find_executable(&[first, second.clone()], "codex");
+        assert_eq!(found, Some(second.join("codex")));
+    }
+
+    /// A CLI installed by npm under nvm, for an app started from the desktop: neither the CLI nor
+    /// the `node` it runs on is on `PATH`, and the CLI is a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_outside_path_is_found_and_runs() {
+        let (home, _) = mock::make_mock_script("nvm", "");
+        let versions = home.0.join(".nvm/versions/node");
+        for version in ["v9.11.2", "v22.12.0", "v24.0.0"] {
+            let bin = versions.join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            if version == "v24.0.0" {
+                continue; // The CLI was not installed for this one.
+            }
+            // Prints the version it belongs to and the name the CLI was called with.
+            mock::install_script(
+                &bin.join("ssolver-mock-node"),
+                &format!("#!/bin/sh\necho {version} \"${{1##*/}}\"\n"),
+            );
+            mock::install_script(&bin.join("cli.js"), "#!/usr/bin/env ssolver-mock-node\n");
+            std::os::unix::fs::symlink("cli.js", bin.join("codex")).unwrap();
+        }
+
+        let found = find_executable(&fallback_dirs(&home.0), "codex").unwrap();
+        assert_eq!(found, versions.join("v22.12.0/bin/codex"));
+        let output = configure_command(&found, "").output().await.unwrap();
+        assert_eq!(decode_output(&output.stdout), "v22.12.0 codex\n");
+    }
+
+    #[test]
+    fn path_is_only_changed_for_a_cli_outside_it() {
+        let [a, b, c] = ["a", "b", "c"].map(|name| std::env::temp_dir().join(name));
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(path_for_cli(&b.join("tool"), &path), None);
+        assert_eq!(
+            path_for_cli(&c.join("tool"), &path),
+            Some(std::env::join_paths([&c, &a, &b]).unwrap())
+        );
     }
 
     #[cfg(target_os = "windows")]
