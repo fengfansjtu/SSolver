@@ -4,6 +4,8 @@
 
 <h1 align="center">SSolver</h1>
 
+<p align="center">简体中文 | <a href="README.en.md">English</a></p>
+
 基于 **Tauri v2 + Rust + React** 构建的跨平台（**Windows + Linux X11 / Wayland**）置顶浮窗识题助手。
 
 按下全局快捷键后自动隐藏浮窗、截取当前所在屏幕（或长题多次截图），通过 **OpenAI 兼容视觉大模型 API** 流式输出：

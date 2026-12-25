@@ -1,5 +1,7 @@
 # 参与贡献
 
+简体中文 | [English](CONTRIBUTING.en.md)
+
 欢迎提交 Issue 和 Pull Request。
 
 ## 贡献授权条款
@@ -13,6 +15,8 @@ SSolver 同时以 [PolyForm Noncommercial 1.0.0](LICENSE.md) 和商业授权两�
 你仍然保留自己贡献的版权，可以把它用在任何其他地方。
 
 贡献中如果包含第三方代码，请在 Pull Request 里写明来源和许可协议。GPL、AGPL 等要求衍生作品以相同协议发布的代码，以及禁止商用的代码，都无法合并，因为它们与本项目的授权方式冲突。
+
+本条款提供中文和[英文](CONTRIBUTING.en.md)两个版本，内容不一致时以中文版为准。
 
 ## 提交前检查
 
