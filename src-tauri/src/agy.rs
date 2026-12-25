@@ -251,7 +251,6 @@ pub async fn stream_solve_agy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn parse_agy_models_output_strips_spinner_and_parses_ids() {
@@ -302,6 +301,7 @@ mod tests {
     #[cfg(unix)]
     mod mock_cli_tests {
         use super::*;
+        use std::time::Duration;
 
         use crate::cli_process::mock::{make_mock_script, sample_shots, timeouts};
 
