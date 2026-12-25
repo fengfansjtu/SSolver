@@ -129,3 +129,18 @@ API 后端的「代理地址」留空时，沿用 `HTTP_PROXY` / `HTTPS_PROXY` �
 - **OpenAI**：Base URL `https://api.openai.com/v1`，Model `gpt-4o`
 - **OpenRouter**：Base URL `https://openrouter.ai/api/v1`，Model `google/gemini-2.5-flash` 或 `openai/gpt-4o`
 - **本地 Ollama**：Base URL `http://127.0.0.1:11434/v1`，Model `qwen2.5vl:7b`（本地地址可留空 API Key）
+
+---
+
+## 许可协议
+
+SSolver 的源码公开可见，但**未经授权不得商用**：
+
+- **非商业用途免费**：按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权。个人学习、研究和兴趣项目，以及学校、公益组织、公共研究机构、政府机构等，可以免费使用、修改和分发。分发时须附上协议全文或其网址，并保留下面的 Required Notice 一行。
+- **商业用途需购买商业授权**：例如在公司业务中使用（包括内部使用），或集成到收费的产品和服务中。请[提交 Issue](https://github.com/fengfansjtu/SSolver/issues/new) 并在标题注明「商业授权」。
+
+Required Notice: Copyright 2026 fengfansjtu (https://github.com/fengfansjtu/SSolver)
+
+以上是便于理解的说明，具体权利和义务以 [LICENSE.md](LICENSE.md) 原文为准。第三方依赖按各自的许可协议授权。
+
+参与贡献前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 中的贡献授权条款。

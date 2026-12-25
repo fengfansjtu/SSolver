@@ -3,6 +3,7 @@ name = "ssolver"
 version = "0.1.8"
 description = "Cross-platform floating overlay that captures the screen and solves programming problems with OpenAI-compatible Vision LLMs"
 authors = ["fengfansjtu"]
+license = "PolyForm-Noncommercial-1.0.0"
 edition = "2021"
 
 [lib]
