@@ -5,9 +5,9 @@ use crate::cli_process::{
     CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
-use crate::config::AppConfig;
+use crate::config::{write_private, AppConfig};
 use crate::llm::{ConversationTurn, DeltaKind};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -200,6 +200,28 @@ impl CliStream for AgyStreamState {
     }
 }
 
+/// Settings for one run, taking precedence over the user's own. Screenshots are untrusted input, and
+/// a user who works with agy may have it approve every tool, so without these a page that tells the
+/// model to run a command could get its way. What is left is reading files, and outside the
+/// workspace (and the system's temp directory) not even that: agy refuses whatever it would have to
+/// ask for. Neither `--sandbox` nor `toolPermission: strict` will do: the first leaves the approvals
+/// as they are, the second refuses to read the screenshots as well. Sub-agents get the same rules.
+/// The one tool without a permission is web search, which only tells Google what it looks for.
+fn restricted_settings() -> Value {
+    serde_json::json!({
+        "toolPermission": "request-review",
+        // The default "auto" mode reads files anywhere without asking.
+        "agentMode": "",
+        "allowNonWorkspaceAccess": false,
+        // Deny rules win over the allow rules the user has saved. Those stay in force unless they
+        // are replaced; the ones shared with the Antigravity app always do.
+        "permissions": {
+            "allow": [],
+            "deny": ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_solve_agy(
     cfg: &AppConfig,
@@ -216,12 +238,19 @@ pub async fn stream_solve_agy(
 
     let (tmp_dir, image_paths) = write_temp_screenshots("agy", screenshots)?;
     let prompt = build_agy_prompt(cfg, &image_paths, prior_turns, user_text)?;
+    let settings = tmp_dir.path().join("agy_settings.json");
+    write_private(&settings, restricted_settings().to_string().as_bytes())
+        .context("写入 agy 临时设置失败")?;
 
     let mut cmd = configure_command(&bin, &cfg.agy_proxy);
     cmd.current_dir(tmp_dir.path())
-        .args(["-p", &prompt, "--add-dir"])
+        .arg("--settings")
+        .arg(&settings)
+        .arg("--add-dir")
         .arg(tmp_dir.path())
         .args([
+            // A shared server would keep its own settings, and go on after this process is killed.
+            "--no-server",
             "--output-format",
             "stream-json",
             "--disable-slash-commands",
@@ -240,7 +269,9 @@ pub async fn stream_solve_agy(
         login_hint: AGY_LOGIN_HINT,
         bin: &bin,
         cmd,
-        stdin: None,
+        // Not an argument: other users can read those, their length is limited, and Windows does
+        // not allow line breaks in the arguments of a `.cmd` launcher.
+        stdin: Some(prompt),
         request_id,
         active_counter,
         timeouts,
@@ -378,6 +409,70 @@ exit 0"#,
         }
 
         #[tokio::test]
+        async fn output_in_another_encoding_hides_neither_answer_nor_error() {
+            let (res, out) = run_agy(
+                "gbk_stdout",
+                r#"printf '\xb2\xbb\xca\xc7\n'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"答案"}}'"#,
+                IDLE,
+            )
+            .await;
+            res.unwrap();
+            assert_eq!(out, "答案");
+
+            let (res, _) = run_agy(
+                "gbk_stderr",
+                r#"printf 'quota \xb2\xbb\xca\xc7\n' >&2
+exit 1"#,
+                IDLE,
+            )
+            .await;
+            assert!(res.unwrap_err().to_string().contains("quota"));
+        }
+
+        #[tokio::test]
+        async fn plenty_of_stderr_neither_blocks_nor_fails_the_cli() {
+            // More than is kept and than fits into the pipe.
+            let (res, out) = run_agy(
+                "noisy",
+                r#"set -e
+head -c 300000 /dev/zero | tr '\0' x >&2
+echo '{"event":"result","result":{"status":"SUCCESS","response":"答案"}}'"#,
+                IDLE,
+            )
+            .await;
+            res.unwrap();
+            assert_eq!(out, "答案");
+        }
+
+        #[tokio::test]
+        async fn output_after_the_answer_does_not_keep_the_cli_from_exiting() {
+            // Prints more than fits into the pipe, then leaves a mark next to the script.
+            let (dir, script) = make_mock_script(
+                "chatty",
+                r#"echo '{"event":"result","result":{"status":"SUCCESS","response":"答案"}}'
+head -c 300000 /dev/zero && touch "$(dirname "$0")/finished""#,
+            );
+            let cfg = AppConfig {
+                agy_cli_path: script.to_string_lossy().to_string(),
+                ..AppConfig::default()
+            };
+            stream_solve_agy(
+                &cfg,
+                &sample_shots(),
+                &[],
+                None,
+                1,
+                &AtomicU64::new(1),
+                timeouts(IDLE),
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+            assert!(dir.0.join("finished").exists());
+        }
+
+        #[tokio::test]
         async fn stream_solve_agy_times_out_when_cli_hangs() {
             let (res, _) = run_agy("hang", "sleep 5", Duration::from_millis(200)).await;
             assert!(res.unwrap_err().to_string().contains("无响应"));
@@ -389,6 +484,55 @@ exit 0"#,
             let (res, out) = run_agy("args", echo_args, IDLE).await;
             res.unwrap();
             assert!(out.starts_with("--print-timeout 20s --model"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn agy_gets_the_prompt_on_stdin_and_may_only_read() {
+            // Reports whether the prompt is among the arguments / on stdin, then the settings file.
+            let body = r#"case "$*" in *截图*) in_args=yes;; *) in_args=no;; esac
+case "$(cat)" in *screen_1.jpg*) in_stdin=yes;; *) in_stdin=no;; esac
+while [ "$1" != --settings ]; do shift; done
+settings=$(sed 's/"/\\"/g' "$2")
+echo "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"$in_args $in_stdin $settings\"}}""#;
+            let (res, out) = run_agy("stdin", body, IDLE).await;
+            res.unwrap();
+            let settings = out.strip_prefix("no yes ").expect(&out);
+            let settings: Value = serde_json::from_str(settings).unwrap();
+            assert_eq!(settings["toolPermission"], "request-review");
+            assert_eq!(settings["allowNonWorkspaceAccess"], false);
+            assert_eq!(settings["permissions"]["allow"], serde_json::json!([]));
+            let denied = settings["permissions"]["deny"].as_array().unwrap();
+            for rule in ["command(*)", "write_file(*)", "mcp(*)"] {
+                assert!(denied.iter().any(|d| d == rule), "{rule}");
+            }
+        }
+
+        /// Uses the installed agy and its quota: `cargo test real_agy -- --ignored --nocapture`
+        /// with `SSOLVER_TEST_IMAGE` set to a JPEG of a question and `SSOLVER_TEST_ANSWER` to what
+        /// the answer has to contain.
+        #[tokio::test]
+        #[ignore]
+        async fn real_agy_reads_a_screenshot_with_restricted_settings() {
+            use base64::Engine;
+            let image = std::fs::read(std::env::var("SSOLVER_TEST_IMAGE").unwrap()).unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(image);
+            let mut shot = CapturedImage::for_test("real");
+            shot.data_url = format!("data:image/jpeg;base64,{encoded}");
+            let mut out = String::new();
+            stream_solve_agy(
+                &AppConfig::default(),
+                &[shot],
+                &[],
+                None,
+                1,
+                &AtomicU64::new(1),
+                CliTimeouts::from_config(&AppConfig::default()),
+                |_, d| out.push_str(&d),
+            )
+            .await
+            .unwrap();
+            println!("{out}");
+            assert!(out.contains(&std::env::var("SSOLVER_TEST_ANSWER").unwrap()));
         }
 
         #[tokio::test]

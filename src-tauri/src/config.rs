@@ -242,7 +242,7 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
     // Parse failure: keep a byte-exact backup, then recover every field that is still valid.
     let backup = backup_path(path);
     let (config, dropped) = salvage_config(text);
-    match fs::write(&backup, &bytes) {
+    match write_private(&backup, &bytes) {
         Ok(()) => {
             // The original is safe in the backup, so write the repaired config back once: the next
             // launch then reads a valid file instead of backing up and warning all over again.
@@ -314,6 +314,27 @@ pub fn salvage_config(text: &str) -> (AppConfig, Vec<String>) {
     (serde_json::from_value(merged).unwrap_or_default(), dropped)
 }
 
+/// Writes a file only the current user can read (on Unix; on Windows the user's profile already is),
+/// even if one with wider permissions is already there.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
     save_config_to(&config_file_path(), cfg)
 }
@@ -322,28 +343,14 @@ pub fn save_config(cfg: &AppConfig) -> Result<()> {
 /// a concurrent reader never sees a half-written config. The file holds the API key, so it is
 /// created owner-only on Unix.
 pub fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
-    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(cfg).context("Failed to serialize config")?;
     let tmp = path.with_extension("json.tmp");
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        file.write_all(json.as_bytes())
-            .and_then(|_| file.sync_all())
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-    }
+    write_private(&tmp, json.as_bytes())
+        .with_context(|| format!("Failed to write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))?;
     Ok(())
 }
@@ -387,6 +394,21 @@ pub fn detect_desktop_env() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_do_not_keep_wider_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let path = dir.join("config.json.tmp");
+        fs::write(&path, "left over from a crash").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"secret").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_config_uses_cpp_and_active_monitor() {
@@ -454,6 +476,13 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), original);
+        #[cfg(unix)]
+        {
+            // It holds the API key just like the config itself.
+            use std::os::unix::fs::PermissionsExt;
+            let mode = backups[0].metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

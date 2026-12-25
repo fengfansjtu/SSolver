@@ -11,9 +11,11 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::task::JoinSet;
 
 fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -200,6 +202,57 @@ pub(crate) fn configure_command(bin: &Path, proxy: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Decodes what a program printed, line by line: the CLIs write UTF-8, but on Windows `cmd.exe` and
+/// system messages in between use the legacy code page (GBK on a Chinese system).
+pub(crate) fn decode_output(bytes: &[u8]) -> String {
+    bytes
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| match std::str::from_utf8(line) {
+            Ok(text) => text.to_string(),
+            Err(_) => decode_legacy(line),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn decode_legacy(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    // Never more UTF-16 units than bytes, so one call with a buffer of that size is enough.
+    let mut wide = vec![0u16; bytes.len()];
+    let written =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    match usize::try_from(written) {
+        Ok(n) if n > 0 => String::from_utf16_lossy(&wide[..n]),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[cfg(not(windows))]
+fn decode_legacy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// How much of a CLI's stderr is kept for the error message.
+const MAX_STDERR: usize = 64 * 1024;
+
+/// Reads stderr to its end but keeps only the beginning. It has to go on reading: a CLI blocks once
+/// the pipe is full, and fails when the pipe is closed.
+async fn collect_stderr(mut pipe: ChildStderr, kept: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        if let Ok(mut kept) = kept.lock() {
+            let room = MAX_STDERR.saturating_sub(kept.len());
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
 }
 
 /// How long a CLI may take to exit after it reported completion. The answer is already final by
@@ -462,17 +515,15 @@ pub(crate) async fn run_streaming_cli(
         .stdout
         .take()
         .ok_or_else(|| anyhow!("无法读取 {cli_label} 标准输出"))?;
-    let mut stderr = child.stderr.take();
+    // In a `JoinSet` so that the readers are aborted with this run, however it ends.
+    let mut pipe_readers = JoinSet::new();
+    let stderr_text = Arc::new(Mutex::new(Vec::new()));
+    if let Some(pipe) = child.stderr.take() {
+        pipe_readers.spawn(collect_stderr(pipe, stderr_text.clone()));
+    }
 
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(ref mut err_pipe) = stderr {
-            let _ = err_pipe.read_to_string(&mut buf).await;
-        }
-        buf
-    });
-
-    let mut lines = BufReader::new(stdout).lines();
+    let mut stdout = BufReader::new(stdout);
+    let mut line = Vec::new();
     let mut got_done = false;
     let mut last_notice: Option<String> = None;
     let deadline = tokio::time::Instant::now() + timeouts.total;
@@ -486,7 +537,9 @@ pub(crate) async fn run_streaming_cli(
 
         let wait_limit = timeouts.idle.min(remaining);
         let hit_total = remaining <= timeouts.idle;
-        let next = match tokio::time::timeout(wait_limit, lines.next_line()).await {
+        line.clear();
+        let read = stdout.read_until(b'\n', &mut line);
+        let len = match tokio::time::timeout(wait_limit, read).await {
             Ok(res) => res.with_context(|| format!("读取 {cli_label} 输出流失败"))?,
             Err(_) => {
                 terminate(&mut child, &mut tree).await;
@@ -500,16 +553,16 @@ pub(crate) async fn run_streaming_cli(
             }
         };
 
-        let Some(line) = next else {
+        if len == 0 {
             break;
-        };
+        }
 
         if active_counter.load(Ordering::SeqCst) != request_id {
             terminate(&mut child, &mut tree).await;
             return Ok(());
         }
 
-        match stream.handle_line(&line, &mut on_delta) {
+        match stream.handle_line(&decode_output(&line), &mut on_delta) {
             LineAction::Continue => {}
             LineAction::Notice(msg) => last_notice = Some(msg),
             LineAction::Done => {
@@ -526,6 +579,10 @@ pub(crate) async fn run_streaming_cli(
     }
 
     let exit_limit = if got_done {
+        // Whatever else the CLI prints must not fill the pipe and keep it from exiting.
+        pipe_readers.spawn(async move {
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+        });
         DONE_EXIT_GRACE.min(timeouts.exit)
     } else {
         timeouts.exit
@@ -552,10 +609,10 @@ pub(crate) async fn run_streaming_cli(
     }
     if !got_done && !status.success() {
         // Bounded: a process the CLI left behind can keep stderr open indefinitely.
-        let stderr_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
+        let _ = tokio::time::timeout(Duration::from_secs(2), pipe_readers.join_next()).await;
+        let stderr_text = stderr_text
+            .lock()
+            .map(|bytes| decode_output(&bytes))
             .unwrap_or_default();
         let detail = match last_notice {
             Some(notice) => format!("{notice}\n{stderr_text}"),
@@ -628,9 +685,9 @@ pub(crate) async fn run_cli_query(
     tree.release();
     let output = output.with_context(|| format!("读取 {cli_label} 输出失败"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = decode_output(&output.stdout);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = decode_output(&output.stderr);
         let raw = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
@@ -643,7 +700,7 @@ pub(crate) async fn run_cli_query(
             output.status.code(),
         ));
     }
-    Ok(stdout.into_owned())
+    Ok(stdout)
 }
 
 async fn terminate(child: &mut Child, tree: &mut ProcessTree) {
@@ -694,6 +751,7 @@ pub(crate) fn friendly_cli_error(
     if lower.contains("unknown option")
         || lower.contains("unexpected argument")
         || lower.contains("unrecognized subcommand")
+        || lower.contains("provided but not defined")
     {
         return anyhow!(
             "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
@@ -796,10 +854,22 @@ mod tests {
     }
 
     #[test]
+    fn undecodable_lines_do_not_affect_the_others() {
+        // "不是" in GBK, as `cmd.exe` prints it on a Chinese Windows, between UTF-8 lines.
+        let text = decode_output(b"first\nagy \xb2\xbb\xca\xc7\n\xe7\xad\x94\xe6\xa1\x88");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first");
+        assert!(lines[1].starts_with("agy ") && lines[1].len() > 4);
+        assert_eq!(lines[2], "答案");
+    }
+
+    #[test]
     fn outdated_cli_gets_an_upgrade_hint() {
         for raw in [
             "error: unknown option '--tools'",
             "error: unexpected argument '--ephemeral' found",
+            "flags provided but not defined: -no-server",
         ] {
             let msg = friendly_cli_error("X", "请登录", raw, Some(1)).to_string();
             assert!(msg.contains("版本过旧"), "{msg}");

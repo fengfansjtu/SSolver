@@ -224,6 +224,8 @@ pub struct AppState {
     pub capturing: Arc<AtomicBool>,
     pub request_counter: Arc<AtomicU64>,
     pub active_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Set once the app is shutting down.
+    pub quitting: AtomicBool,
     pub registered_hotkeys: Arc<RwLock<Vec<String>>>,
     pub hotkey_warnings: Arc<RwLock<Vec<String>>>,
     /// Where the user last left the overlay. Some window managers re-place a window when it is
@@ -1167,6 +1169,17 @@ async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> R
 }
 
 fn quit_application(app: &AppHandle) {
+    // A second request would find no task to wait for and exit while the first is cleaning up.
+    if app
+        .state::<AppState>()
+        .quitting
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app_clone.state::<AppState>();
@@ -1394,6 +1407,7 @@ pub fn run() {
         capturing: Arc::new(AtomicBool::new(false)),
         request_counter: Arc::new(AtomicU64::new(0)),
         active_task: Arc::new(Mutex::new(None)),
+        quitting: AtomicBool::new(false),
         registered_hotkeys: Arc::new(RwLock::new(Vec::new())),
         hotkey_warnings: Arc::new(RwLock::new(Vec::new())),
         last_position: std::sync::Mutex::new(None),
@@ -1452,19 +1466,24 @@ pub fn run() {
 
                 let app_handle = handle.clone();
                 let resized_win = win.clone();
-                win.on_window_event(move |event| {
-                    let WindowEvent::Resized(size) = event else {
-                        return;
-                    };
-                    let scale = resized_win.scale_factor().unwrap_or(1.0).max(0.5);
-                    let taken_over = app_handle
-                        .state::<AppState>()
-                        .auto_height
-                        .lock()
-                        .is_ok_and(|mut auto| auto.on_resized(f64::from(size.height) / scale));
-                    if taken_over {
-                        emit_height_mode(&app_handle, true);
+                win.on_window_event(move |event| match event {
+                    WindowEvent::Resized(size) => {
+                        let scale = resized_win.scale_factor().unwrap_or(1.0).max(0.5);
+                        let taken_over =
+                            app_handle.state::<AppState>().auto_height.lock().is_ok_and(
+                                |mut auto| auto.on_resized(f64::from(size.height) / scale),
+                            );
+                        if taken_over {
+                            emit_height_mode(&app_handle, true);
+                        }
                     }
+                    // Alt+F4 or the window manager. Left alone, closing the last window ends the
+                    // process at once, with a running CLI and its screenshots left behind.
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        quit_application(&app_handle);
+                    }
+                    _ => {}
                 });
             }
 

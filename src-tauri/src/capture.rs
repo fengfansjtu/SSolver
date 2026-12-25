@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use crate::cli_process::PrivateTempDir;
+use crate::cli_process::{PrivateTempDir, ProcessTree};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -8,6 +8,8 @@ use image::imageops::{self, FilterType};
 use image::{DynamicImage, RgbImage};
 use serde::Serialize;
 use std::io::Cursor;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 /// Screenshots are scaled down until they fit one of these edges: 1920 px wide for ordinary
 /// monitors, 1080 px high for ultrawide ones and for several monitors in one picture, whose text
@@ -124,9 +126,10 @@ fn encode_captured_image(mut img: DynamicImage, monitor_label: String) -> Result
 fn capture_platform_image(capture_mode: &str) -> Result<Vec<Grab>> {
     let session = crate::config::detect_session_type();
     if session == "wayland" {
-        if let Ok(res) = capture_linux_wayland_cli(capture_mode) {
-            return Ok(res);
-        }
+        let cli_err = match capture_linux_wayland_cli(capture_mode) {
+            Ok(res) => return Ok(res),
+            Err(e) => e,
+        };
         // If XWayland DISPLAY is available, try X11 as last resort before failing
         if !std::env::var("DISPLAY").unwrap_or_default().is_empty() {
             if let Ok(res) = capture_linux_x11(capture_mode) {
@@ -134,7 +137,7 @@ fn capture_platform_image(capture_mode: &str) -> Result<Vec<Grab>> {
             }
         }
         return Err(anyhow!(
-            "Wayland 截屏失败：请安装 grim（wlroots/Hyprland/Sway）、spectacle（KDE）或 gnome-screenshot（GNOME）"
+            "Wayland 截屏失败：请确认已安装 grim（wlroots/Hyprland/Sway）、spectacle（KDE）或 gnome-screenshot（GNOME）。{cli_err:#}"
         ));
     }
 
@@ -379,13 +382,52 @@ fn parse_wayland_outputs(json: &str) -> Vec<WaylandOutput> {
     outputs.into_iter().map(|(_, output)| output).collect()
 }
 
+/// How long a screenshot tool may take. The overlay is hidden and its hotkeys do nothing until the
+/// capture is over, so a tool that waits for a dialog or for D-Bus must not hold it up for good.
+#[cfg(target_os = "linux")]
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Asking the compositor for its outputs is instant when it works at all.
+#[cfg(target_os = "linux")]
+const OUTPUTS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs a helper program to its end, or kills it and everything it started after `limit`.
+/// Must not be called on an async worker thread.
+#[cfg(target_os = "linux")]
+fn run_tool<S: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[S],
+    limit: Duration,
+) -> Result<std::process::Output> {
+    use std::process::Stdio;
+    tauri::async_runtime::block_on(async {
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        ProcessTree::prepare(&mut cmd);
+        let child = cmd.spawn()?;
+        let mut tree = ProcessTree::attach(&child);
+        // Pinned so that the child outlives the timeout: the tree is killed before its leader.
+        let finished = child.wait_with_output();
+        tokio::pin!(finished);
+        let Ok(output) = tokio::time::timeout(limit, &mut finished).await else {
+            tree.kill();
+            return Err(anyhow!("{} 秒内没有完成，已终止", limit.as_secs_f32()));
+        };
+        tree.release();
+        Ok(output?)
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn detect_wayland_outputs() -> Vec<WaylandOutput> {
     for (cmd, args) in [
         ("hyprctl", &["monitors", "-j"][..]),
         ("swaymsg", &["-t", "get_outputs"][..]),
     ] {
-        if let Ok(out) = std::process::Command::new(cmd).args(args).output() {
+        if let Ok(out) = run_tool(cmd, args, OUTPUTS_TIMEOUT) {
             if out.status.success() {
                 let outputs = parse_wayland_outputs(&String::from_utf8_lossy(&out.stdout));
                 if !outputs.is_empty() {
@@ -409,7 +451,11 @@ fn capture_linux_wayland_cli(capture_mode: &str) -> Result<Vec<Grab>> {
         let grabs: Result<Vec<Grab>> = outputs
             .iter()
             .map(|output| {
-                let (img, _) = run_cli_capture_candidates(&[grim_output(&output.name)], &tmp_path)?;
+                let (img, _) = run_cli_capture_candidates(
+                    &[grim_output(&output.name)],
+                    &tmp_path,
+                    TOOL_TIMEOUT,
+                )?;
                 let label = format!("{} ({}x{})", output.name, img.width(), img.height());
                 Ok((img, label))
             })
@@ -438,7 +484,7 @@ fn capture_linux_wayland_cli(capture_mode: &str) -> Result<Vec<Grab>> {
     ));
     candidates.push(("gnome-screenshot", vec!["-f".into(), tmp_path.clone()]));
 
-    run_cli_capture_candidates(&candidates, &tmp_path).map(|grab| vec![grab])
+    run_cli_capture_candidates(&candidates, &tmp_path, TOOL_TIMEOUT).map(|grab| vec![grab])
 }
 
 #[cfg(target_os = "linux")]
@@ -454,7 +500,7 @@ fn capture_linux_cli_fallback() -> Result<Grab> {
         ("scrot", vec![tmp_path.clone()]),
     ];
 
-    run_cli_capture_candidates(&candidates, &tmp_path)
+    run_cli_capture_candidates(&candidates, &tmp_path, TOOL_TIMEOUT)
 }
 
 #[cfg(target_os = "linux")]
@@ -462,34 +508,31 @@ fn temp_png_path(dir: &PrivateTempDir) -> String {
     dir.path().join("screen.png").to_string_lossy().to_string()
 }
 
+/// Tries the tools in order until one has written a usable picture to `tmp_path`.
 #[cfg(target_os = "linux")]
-fn run_cli_capture_candidates(candidates: &[(&str, Vec<String>)], tmp_path: &str) -> Result<Grab> {
+fn run_cli_capture_candidates(
+    candidates: &[(&str, Vec<String>)],
+    tmp_path: &str,
+    limit: Duration,
+) -> Result<Grab> {
     let mut errors = Vec::new();
     for (cmd, args) in candidates {
-        let status = std::process::Command::new(cmd).args(args).output();
-        match status {
-            Ok(out) if out.status.success() => {
-                let bytes = std::fs::read(tmp_path);
-                let _ = std::fs::remove_file(tmp_path);
-                if let Ok(data) = bytes {
-                    let img = image::load_from_memory(&data)
-                        .with_context(|| format!("Failed to decode PNG produced by {cmd}"))?;
-                    let label = format!("{cmd} ({}x{})", img.width(), img.height());
-                    return Ok((img, label));
-                }
-            }
-            Ok(out) => {
-                let _ = std::fs::remove_file(tmp_path);
+        let grabbed = run_tool(cmd, args, limit).and_then(|out| {
+            if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                errors.push(format!(
-                    "{cmd}: exit {:?} ({})",
-                    out.status.code(),
-                    stderr.trim()
-                ));
+                return Err(anyhow!("exit {:?} ({})", out.status.code(), stderr.trim()));
             }
-            Err(e) => {
-                errors.push(format!("{cmd}: {e}"));
+            let data = std::fs::read(tmp_path).context("没有生成截图文件")?;
+            image::load_from_memory(&data).context("生成的截图无法解码")
+        });
+        // A leftover must not pass for the picture of the next tool.
+        let _ = std::fs::remove_file(tmp_path);
+        match grabbed {
+            Ok(img) => {
+                let label = format!("{cmd} ({}x{})", img.width(), img.height());
+                return Ok((img, label));
             }
+            Err(e) => errors.push(format!("{cmd}: {e:#}")),
         }
     }
     Err(anyhow!(
@@ -638,6 +681,54 @@ mod tests {
             assert!(shot.thumbnail_url.len() < 20_000);
             assert!(shot.width > 0 && shot.height > 0);
             assert!(!shot.monitor_label.is_empty());
+        }
+    }
+
+    /// Runs the scripts as screenshot tools, from a blocking thread like the real capture.
+    #[cfg(target_os = "linux")]
+    fn grab_with(scripts: &[&str]) -> Result<Grab> {
+        use crate::cli_process::mock::make_mock_script;
+        let dir = PrivateTempDir::create("tools").unwrap();
+        let tmp_path = temp_png_path(&dir);
+        let tools: Vec<_> = scripts
+            .iter()
+            .map(|body| make_mock_script("shot", body))
+            .collect();
+        let candidates: Vec<(String, Vec<String>)> = tools
+            .iter()
+            .map(|(_, script)| (script.display().to_string(), vec![tmp_path.clone()]))
+            .collect();
+        tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(move || {
+            let candidates: Vec<_> = candidates
+                .iter()
+                .map(|(cmd, args)| (cmd.as_str(), args.clone()))
+                .collect();
+            run_cli_capture_candidates(&candidates, &tmp_path, Duration::from_millis(500))
+        }))
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failing_screenshot_tool_does_not_stop_the_next_one() {
+        let mut png = Cursor::new(Vec::new());
+        RgbImage::new(4, 3)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let works = format!("echo {} | base64 -d > \"$1\"", BASE64.encode(png.get_ref()));
+
+        // Hangs (in a child of its own), writes garbage, writes nothing, fails.
+        let broken = ["sleep 30", "echo garbage > \"$1\"", "exit 0", "exit 3"];
+        for script in broken {
+            let (img, _) = grab_with(&[script, &works]).expect(script);
+            assert_eq!((img.width(), img.height()), (4, 3), "{script}");
+        }
+
+        let started = std::time::Instant::now();
+        let err = grab_with(&broken).unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        for reason in ["已终止", "无法解码", "没有生成截图文件", "exit Some(3)"] {
+            assert!(err.contains(reason), "{reason}: {err}");
         }
     }
 

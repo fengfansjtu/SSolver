@@ -1,8 +1,8 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::{
-    configure_command, format_cli_missing_error, normalize_proxy_url, resolve_cli_binary,
-    run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo, CliRun, CliStream,
-    CliTimeouts, LineAction,
+    configure_command, decode_output, format_cli_missing_error, normalize_proxy_url,
+    resolve_cli_binary, run_cli_query, run_streaming_cli, write_temp_screenshots, CliModelInfo,
+    CliRun, CliStream, CliTimeouts, LineAction,
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
@@ -592,8 +592,8 @@ async fn check_cli_version(
         .map_err(|_| anyhow!("执行 {cli_label} --version 超时"))?
         .with_context(|| format!("启动 {cli_label} 失败: {}", bin.display()))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = decode_output(&output.stdout);
+    let stderr = decode_output(&output.stderr);
     let combined = if stdout.trim().is_empty() {
         stderr.trim()
     } else {
