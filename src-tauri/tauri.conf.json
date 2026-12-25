@@ -40,5 +40,12 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/fengfansjtu/SSolver/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg3NUY3QkE3OUZCQTk1NDcKUldSSGxicWZwM3RmaDNiMVRUSFBZaHRnME9rUG1hbS9RMWJqWjlSejdHczVMN3dzUHczN3A5MVgK",
+      "requireSignedVersion": true
+    }
   }
 }

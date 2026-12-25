@@ -34,6 +34,7 @@ Press a global hotkey and SSolver hides its overlay, captures the current screen
   - **Local `claude` CLI (no API key)**: uses your Claude Code CLI (`claude`) with its existing subscription login or environment variables. Only the `Read` tool is enabled, for opening the screenshots (it cannot run commands or modify files), and no session is saved. Both the thinking and the answer are streamed.
   - **Local `codex` CLI (no API key)**: uses your OpenAI Codex CLI (`codex`) and its logged-in quota. Screenshots are passed with `--image` in a read-only sandbox, and no session is saved.
   - **Model drop-down**: with a local CLI backend, the settings panel asks the CLI itself which models are available and lists them (this uses no quota). Click "Refresh list" (刷新列表) to ask again. You can also pick "CLI default model" (CLI 默认模型), or "Custom model ID…" (自定义模型 ID…) to type one in.
+- **Updates from within the app**: SSolver checks the latest GitHub release at startup and once a day, and shows a notice at the top of the overlay when there is a new version. "Update and restart" (更新并重启) downloads it, verifies its signature and installs it (`.deb` / `.rpm` packages ask for your system password). The check uses the proxy address of the current backend, or the system proxy if that is empty. You can turn it off in the settings, or check by hand with "Check for updates" (检查更新).
 - **One-click copy**: streaming Markdown with syntax highlighting; copy a single code block (复制代码) or the full answer (复制全文).
 
 ---
@@ -83,7 +84,7 @@ The token can also be sent as a header: `curl -s -H "X-SSolver-Token: <http_toke
 - **System packages on Linux (Ubuntu / Debian)**:
   ```bash
   sudo apt-get update
-  sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev pkg-config build-essential
+  sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config build-essential
   ```
 - **Windows**: Microsoft Visual Studio C++ Build Tools and WebView2 (usually preinstalled on Windows 10/11).
 
@@ -109,6 +110,18 @@ Push a tag that matches `version` in `src-tauri/tauri.conf.json`. GitHub Actions
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+Releases need a signing key, which you create once. The app only installs updates signed with it:
+
+```bash
+npx @tauri-apps/cli signer generate -w ~/.tauri/ssolver.key
+```
+
+- Put the content of `~/.tauri/ssolver.key.pub` into `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+- Store the content of `~/.tauri/ssolver.key` and the password you chose as the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- Keep a backup of the private key. Without it, installed copies can no longer update themselves and have to be reinstalled by hand.
+
+Installed copies can only read releases of a public repository. Drafts and pre-releases are not offered to users.
 
 ---
 

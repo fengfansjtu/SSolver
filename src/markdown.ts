@@ -41,17 +41,16 @@ function escapeText(raw: string): string {
   return escapeHtml(raw).replace(/&amp;(#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|\w+);/g, "&$1;");
 }
 
+/** The highlight.js name or alias for the info string of a code fence, which models also write as
+ *  `c++17`, `python3` or `cpp title="main.cpp"`. */
 function normalizeLanguage(lang?: string): string {
-  const cleaned = (lang || "").trim().toLowerCase();
-  if (!cleaned) return "plaintext";
-  if (cleaned === "c++" || cleaned === "cc" || cleaned === "cxx") return "cpp";
-  if (cleaned === "py") return "python";
-  if (cleaned === "golang") return "go";
-  if (cleaned === "rs") return "rust";
-  if (cleaned === "ts") return "typescript";
-  if (cleaned === "js") return "javascript";
-  return cleaned;
+  const [name] = (lang || "").trim().toLowerCase().split(/[\s,{]/);
+  if (!name) return "plaintext";
+  const withoutVersion = name.replace(/\d.*$/, "");
+  return !hljs.getLanguage(name) && hljs.getLanguage(withoutVersion) ? withoutVersion : name;
 }
+
+export const COPY_CODE_LABEL = "复制代码";
 
 /** Returns the href only when it is a plain http(s) URL; anything else (javascript:, data:, file:...) is dropped. */
 function safeHttpUrl(href: string): string | null {
@@ -82,7 +81,7 @@ const renderer: RendererObject = {
       <div class="code-block">
         <div class="code-header">
           <span class="code-lang">${escapeHtml(displayLang)}</span>
-          <button type="button" class="copy-code-btn" data-code="${encodedRaw}">复制代码</button>
+          <button type="button" class="copy-code-btn" data-code="${encodedRaw}">${COPY_CODE_LABEL}</button>
         </div>
         <pre><code class="hljs language-${escapeHtml(normalized)}">${highlighted}</code></pre>
       </div>

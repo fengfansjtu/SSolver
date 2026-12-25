@@ -27,6 +27,7 @@ export interface AppConfig {
   codex_proxy: string;
   cli_timeout_secs: number;
   exclude_from_capture: boolean;
+  check_updates: boolean;
 }
 
 export type CliProvider = "agy_cli" | "claude_cli" | "codex_cli";
@@ -55,6 +56,18 @@ export interface SessionInfo {
   claude_resolved_path: string | null;
   codex_available: boolean;
   codex_resolved_path: string | null;
+}
+
+/** A released version that is newer than the running one. */
+export interface UpdateInfo {
+  version: string;
+  /** False if the program was not installed from a package and can only be updated by hand. */
+  installable: boolean;
+}
+
+export interface UpdateProgressEvent {
+  /** Downloaded part of the package; null if its size is unknown. */
+  percent: number | null;
 }
 
 /** A screenshot as the UI sees it; the full picture stays in the backend. */

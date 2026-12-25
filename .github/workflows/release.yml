@@ -15,6 +15,9 @@ jobs:
   build:
     strategy:
       fail-fast: false
+      # Both add their packages to the release and to its latest.json, which the app reads to find
+      # updates. At the same time, one could overwrite what the other wrote.
+      max-parallel: 1
       matrix:
         include:
           - platform: ubuntu-22.04
@@ -24,6 +27,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      # Without these, everyone who installs this version could never update from within the app.
+      - name: Check the update signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)" ]; then
+            echo "::error::plugins.updater.pubkey in src-tauri/tauri.conf.json is empty"
+            exit 1
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::The repository secret TAURI_SIGNING_PRIVATE_KEY is not set"
+            exit 1
+          fi
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -61,7 +79,10 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          args: --config src-tauri/tauri.release.conf.json
           tagName: v__VERSION__
           releaseName: "SSolver v__VERSION__"
           releaseBody: |

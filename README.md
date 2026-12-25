@@ -32,6 +32,7 @@
   - **本机 `claude` CLI（免 API Key）**：复用本机 Claude Code CLI（`claude`）及已登录订阅/环境变量，只开放读取截图的 `Read` 工具（不能执行命令或修改文件）、不保存会话记录，并流式输出思考过程与解答。
   - **本机 `codex` CLI（免 API Key）**：复用本机 OpenAI Codex CLI（`codex`）及已登录额度，在只读沙箱中通过 `--image` 识图并输出解答，不保存会话记录。
   - **模型下拉选择**：选用本机 CLI 后端时，设置面板会直接向该 CLI 查询当前可用的模型并列在下拉框中（不消耗额度），可点「刷新列表」重新获取；也可选「CLI 默认模型」，或选「自定义模型 ID…」手动填写。
+- **应用内更新**：启动时及每天自动检查 GitHub 上的最新 Release，有新版本时在浮窗顶部提示，点「更新并重启」即可下载、校验签名并安装（`.deb` / `.rpm` 需要输入系统密码）。检查时使用当前后端的「代理地址」，留空则沿用系统代理；可在设置中关闭自动检查，或点「检查更新」手动检查。
 - **一键复制**：流式 Markdown + 语法高亮渲染，支持单代码块「复制代码」与「复制全文」。
 
 ---
@@ -81,7 +82,7 @@ curl -s "http://127.0.0.1:18765/click-through?token=<http_token>"
 - **Linux（Ubuntu / Debian）系统依赖**：
   ```bash
   sudo apt-get update
-  sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libssl-dev pkg-config build-essential
+  sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config build-essential
   ```
 - **Windows**：安装 Microsoft Visual Studio C++ Build Tools 与 WebView2（Windows 10/11 通常已自带）。
 
@@ -107,6 +108,18 @@ npm run tauri:build
 git tag v0.1.0
 git push origin v0.1.0
 ```
+
+发布前需要准备一次更新签名密钥，应用只安装用它签名的更新包：
+
+```bash
+npx @tauri-apps/cli signer generate -w ~/.tauri/ssolver.key
+```
+
+- 把 `~/.tauri/ssolver.key.pub` 的内容填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+- 把 `~/.tauri/ssolver.key` 的内容和生成时设置的密码，分别存为仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+- 妥善备份私钥：丢失后，已安装的版本无法再自动更新，只能手动重装。
+
+仓库必须公开，已安装的应用才能读取 Release；草稿和预发布版本不会推送给用户。
 
 ---
 

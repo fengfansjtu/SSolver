@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isLocalEndpoint } from "./endpoint";
-import { renderMarkdown } from "./markdown";
+import { COPY_CODE_LABEL, renderMarkdown } from "./markdown";
 import { RequestGate } from "./requestGate";
 import {
   CLI_TIMEOUT_BOUNDS,
@@ -27,6 +28,8 @@ import {
   type SolveChunkEvent,
   type SolveState,
   type SolveStatusEvent,
+  type UpdateInfo,
+  type UpdateProgressEvent,
 } from "./types";
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -58,7 +61,11 @@ const DEFAULT_CONFIG: AppConfig = {
   codex_proxy: "",
   cli_timeout_secs: 600,
   exclude_from_capture: true,
+  check_updates: true,
 };
+
+const RELEASES_URL = "https://github.com/fengfansjtu/SSolver/releases/latest";
+const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 interface CliBackendMeta {
   label: string;
@@ -169,7 +176,10 @@ const NO_DRAG_SELECTOR = [
   "pre",
   ".markdown-body",
   ".reasoning-block",
+  ".user-question-bubble",
+  ".test-result",
   ".banner-error span",
+  ".banner-update span",
   ".cli-box",
   ".composer",
   "[data-no-drag]",
@@ -190,6 +200,18 @@ function handleWindowDragStart(e: React.MouseEvent<HTMLDivElement>) {
   if (isOnScrollbar(target, e)) return;
   e.preventDefault();
   void getCurrentWindow().startDragging();
+}
+
+const copyLabelTimers = new WeakMap<HTMLElement, number>();
+
+/** Shows the outcome of a copy on its button for a moment. */
+function flashCopyResult(btn: HTMLElement, result: string) {
+  window.clearTimeout(copyLabelTimers.get(btn));
+  btn.textContent = result;
+  const timer = window.setTimeout(() => {
+    btn.textContent = COPY_CODE_LABEL;
+  }, 1500);
+  copyLabelTimers.set(btn, timer);
 }
 
 const OPACITY_PREVIEW_MS = 30;
@@ -402,6 +424,12 @@ export default function App() {
   const [copiedFull, setCopiedFull] = useState(false);
   const [configWarningDismissed, setConfigWarningDismissed] = useState(false);
   const [manualHeight, setManualHeight] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  /** The version the user does not want to hear about again until the next start. */
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
+  const [updateStep, setUpdateStep] = useState<string | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<{ ok: boolean; msg: string } | null>(null);
   const [cliModels, setCliModels] = useState<Partial<Record<CliProvider, CliModelList>>>({});
 
   const requestGateRef = useRef(new RequestGate());
@@ -429,14 +457,16 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const [cfg, info] = await Promise.all([
+        const [cfg, info, version] = await Promise.all([
           invoke<AppConfig>("get_config"),
           invoke<SessionInfo>("get_session_info"),
+          getVersion(),
         ]);
         lastSavedOpacityRef.current = Math.round(cfg.window_opacity * 100) / 100;
         setConfig(cfg);
         setDraftConfig(cfg);
         setSessionInfo(info);
+        setAppVersion(version);
         setConfigLoaded(true);
       } catch (err) {
         setErrorMsg(`初始化读取配置失败: ${String(err)}`);
@@ -538,6 +568,12 @@ export default function App() {
         register<HeightModeEvent>("height-mode-changed", (event) => {
           setManualHeight(event.payload.manual);
         }),
+        register<UpdateProgressEvent>("update-progress", (event) => {
+          const { percent } = event.payload;
+          setUpdateStep(
+            percent === 100 ? "正在安装" : `正在下载${percent === null ? "" : ` ${percent}%`}`,
+          );
+        }),
         register<ShotsUpdatedEvent>("shots-updated", (event) => {
           const p = event.payload;
           // A snapshot older than one already shown (e.g. a late event after clear): drop it.
@@ -636,6 +672,8 @@ export default function App() {
     solveState,
     sessionInfo,
     config.click_through,
+    update,
+    dismissedUpdate,
   ]);
 
   useEffect(() => {
@@ -691,22 +729,25 @@ export default function App() {
     if (!encoded) return;
     try {
       await navigator.clipboard.writeText(decodeURIComponent(encoded));
-      const original = btn.textContent;
-      btn.textContent = "已复制 ✓";
-      setTimeout(() => {
-        btn.textContent = original || "复制代码";
-      }, 1500);
+      flashCopyResult(btn, "已复制 ✓");
     } catch {
-      btn.textContent = "复制失败";
+      flashCopyResult(btn, "复制失败");
     }
   };
 
+  /** Shows a changed setting at once, without waiting for the backend. */
+  const showSetting = (change: Partial<AppConfig>) => {
+    setConfig((prev) => ({ ...prev, ...change }));
+    setDraftConfig((prev) => ({ ...prev, ...change }));
+  };
+
   const handleLanguageChange = async (newLang: string) => {
-    setConfig((prev) => ({ ...prev, language: newLang }));
-    setDraftConfig((prev) => ({ ...prev, language: newLang }));
+    const previous = config.language;
+    showSetting({ language: newLang });
     try {
       await invoke("regenerate_with_language", { language: newLang });
     } catch (err) {
+      showSetting({ language: previous });
       setErrorMsg(`切换语言失败: ${String(err)}`);
     }
   };
@@ -734,11 +775,11 @@ export default function App() {
 
   const handleToggleAlwaysOnTop = async () => {
     const next = !config.always_on_top;
-    setConfig((prev) => ({ ...prev, always_on_top: next }));
-    setDraftConfig((prev) => ({ ...prev, always_on_top: next }));
+    showSetting({ always_on_top: next });
     try {
       await invoke("set_always_on_top", { enabled: next });
     } catch (err) {
+      showSetting({ always_on_top: !next });
       setErrorMsg(`切换置顶状态失败: ${String(err)}`);
     }
   };
@@ -834,6 +875,46 @@ export default function App() {
     if (!known?.models && !known?.loading) void loadCliModels(provider);
   }, [showSettings, draftConfig.provider]);
 
+  const findUpdate = async () => {
+    const found = await invoke<UpdateInfo | null>("check_for_update");
+    setUpdate(found);
+    return found;
+  };
+
+  // Nobody asked for this check, so a failure (offline, GitHub blocked) is not worth a message.
+  useEffect(() => {
+    if (!configLoaded || !config.check_updates) return;
+    const check = () => void findUpdate().catch(() => {});
+    check();
+    const timer = window.setInterval(check, UPDATE_CHECK_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [configLoaded, config.check_updates]);
+
+  const handleCheckUpdate = async () => {
+    setUpdateCheck({ ok: true, msg: "正在检查…" });
+    try {
+      const found = await findUpdate();
+      setDismissedUpdate(null);
+      setUpdateCheck({
+        ok: true,
+        msg: found ? `发现新版本 v${found.version}，见窗口上方的提示` : "当前已是最新版本",
+      });
+    } catch (err) {
+      setUpdateCheck({ ok: false, msg: `检查更新失败：${String(err)}` });
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setErrorMsg(null);
+    setUpdateStep("正在准备下载");
+    try {
+      await invoke("install_update");
+    } catch (err) {
+      setUpdateStep(null);
+      setErrorMsg(`更新失败：${String(err)}`);
+    }
+  };
+
   const handleSwitchProvider = async (
     provider: "openai" | "agy_cli" | "claude_cli" | "codex_cli"
   ) => {
@@ -885,6 +966,7 @@ export default function App() {
     try {
       await invoke("submit_text_prompt", { text, followUp });
     } catch (err) {
+      setComposerText((typed) => typed || text);
       setErrorMsg(`发送失败: ${String(err)}`);
     }
   };
@@ -943,6 +1025,7 @@ export default function App() {
               onClick={() => {
                 setDraftConfig(config);
                 setTestResult(null);
+                setUpdateCheck(null);
                 setShowSettings((v) => {
                   if (v) applyNativeOpacity(config.window_opacity);
                   return !v;
@@ -1061,6 +1144,37 @@ export default function App() {
             <button type="button" className="btn" onClick={() => setConfigWarningDismissed(true)}>
               知道了
             </button>
+          </div>
+        )}
+
+        {update && (update.version !== dismissedUpdate || updateStep) && (
+          <div className="banner banner-update">
+            <span>
+              {updateStep
+                ? `${updateStep}（v${update.version}），完成后会自动重启`
+                : `新版本 v${update.version} 已发布，当前为 v${appVersion}。`}
+              {!update.installable && `请到 ${RELEASES_URL} 下载`}
+            </span>
+            {!updateStep && (
+              <div className="banner-actions">
+                {update.installable && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleInstallUpdate()}
+                  >
+                    更新并重启
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setDismissedUpdate(update.version)}
+                >
+                  以后再说
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1476,6 +1590,35 @@ export default function App() {
                 }
                 placeholder="例如：代码请使用 C++20 语法，变量命名尽量简洁。"
               />
+            </div>
+
+            <div className="form-group">
+              <label>软件更新（当前版本 v{appVersion}）</label>
+              <div className="update-row">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={draftConfig.check_updates}
+                    onChange={(e) =>
+                      setDraftConfig({ ...draftConfig, check_updates: e.target.checked })
+                    }
+                  />
+                  <span>启动时及每天自动检查新版本（访问 github.com）</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleCheckUpdate()}
+                  disabled={updateStep !== null}
+                >
+                  检查更新
+                </button>
+              </div>
+              {updateCheck && (
+                <span className={`field-hint ${updateCheck.ok ? "" : "warn"}`}>
+                  {updateCheck.msg}
+                </span>
+              )}
             </div>
 
             {testResult && (

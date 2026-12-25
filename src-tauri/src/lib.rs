@@ -8,6 +8,7 @@ pub mod config;
 pub mod focus;
 pub mod http_api;
 pub mod llm;
+pub mod updates;
 
 use auto_height::AutoHeight;
 use capture::{CapturedImage, ShotPreview};
@@ -25,7 +26,9 @@ use std::time::Duration;
 use tauri::async_runtime::JoinHandle;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::{Mutex, RwLock};
 
@@ -231,13 +234,16 @@ pub struct AppState {
     /// Where the user last left the overlay. Some window managers re-place a window when it is
     /// mapped again after hide(), so every show puts it back here explicitly.
     pub last_position: std::sync::Mutex<Option<PhysicalPosition<i32>>>,
+    /// Counts how often the overlay was shown, so that what one show left for later does not
+    /// interfere with the next one.
+    pub show_counter: AtomicU64,
     /// Startup problem with the config file (unreadable / partly invalid), shown in the UI.
     pub config_warning: std::sync::Mutex<Option<String>>,
     /// False while an unreadable config file must not be overwritten by implicit saves.
     pub config_persist: AtomicBool,
-    /// Set when the local HTTP API could not be started, shown in the UI.
     /// Port the local HTTP API listens on; None if it could not be opened, see `http_warning`.
     pub http_port: Option<u16>,
+    /// Set when the local HTTP API could not be started, shown in the UI.
     pub http_warning: Option<String>,
     pub auto_height: std::sync::Mutex<AutoHeight>,
     /// True when Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeded on the overlay.
@@ -254,10 +260,25 @@ where
     let mut next = guard.clone();
     mutate(&mut next);
     if state.config_persist.load(Ordering::SeqCst) {
-        save_config(&next).map_err(|e| format!("保存配置失败：{e:#}"))?;
+        write_config(&next)?;
     }
     *guard = next.clone();
     Ok(next)
+}
+
+/// Saves what the user entered in the settings. That is their decision, so it is written even if
+/// the original file could not be read at startup. Normal saving resumes only once this worked:
+/// until then the file still is the one that must not be overwritten by accident.
+async fn replace_config(state: &AppState, config: &AppConfig) -> Result<(), String> {
+    let mut guard = state.config.write().await;
+    write_config(config)?;
+    state.config_persist.store(true, Ordering::SeqCst);
+    *guard = config.clone();
+    Ok(())
+}
+
+fn write_config(config: &AppConfig) -> Result<(), String> {
+    save_config(config).map_err(|e| format!("保存配置失败：{e:#}"))
 }
 
 fn emit_status(
@@ -278,17 +299,63 @@ fn emit_status(
     );
 }
 
-/// Hides the overlay, remembering its current position for the next `show_overlay`.
-fn hide_overlay(app: &AppHandle, win: &WebviewWindow) {
+/// Whether the user can see the overlay. A minimized window (Win+D) still counts as visible for
+/// the system.
+fn is_on_screen(win: &WebviewWindow) -> bool {
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+}
+
+/// Remembers where the overlay is for the next `show_overlay`. Only to be called while it is on
+/// screen: Windows reports a position far outside for a minimized window.
+fn remember_position(app: &AppHandle, win: &WebviewWindow) {
     // inner_position, not outer_position: on Linux the outer rect includes the WM frame offset
     // while set_position places the client area, so saving the outer rect made the overlay
     // creep upwards by the frame height on every capture / toggle.
-    if let Ok(pos) = win.inner_position() {
-        if let Ok(mut slot) = app.state::<AppState>().last_position.lock() {
-            *slot = Some(pos);
-        }
+    if let (Ok(pos), Ok(mut slot)) = (
+        win.inner_position(),
+        app.state::<AppState>().last_position.lock(),
+    ) {
+        *slot = Some(pos);
+    }
+}
+
+fn hide_overlay(app: &AppHandle, win: &WebviewWindow) {
+    if is_on_screen(win) {
+        remember_position(app, win);
     }
     let _ = win.hide();
+}
+
+/// A monitor or window: position and size in physical pixels.
+type Area = (PhysicalPosition<i32>, PhysicalSize<u32>);
+
+/// Where to put the overlay so that it can be reached: where it was, unless hardly anything of its
+/// title bar is on a monitor there, e.g. because that monitor was unplugged. It is then moved to
+/// the closest place at which it is on one completely.
+fn reachable_position((pos, size): Area, monitors: &[Area]) -> PhysicalPosition<i32> {
+    /// What has to be visible to grab the overlay: a part of its title bar this wide and high.
+    const GRIP: (i64, i64) = (80, 20);
+    let (x, y) = (i64::from(pos.x), i64::from(pos.y));
+    let (width, height) = (i64::from(size.width), i64::from(size.height));
+    let bounds = |(at, size): &Area| {
+        let (left, top) = (i64::from(at.x), i64::from(at.y));
+        let (right, bottom) = (left + i64::from(size.width), top + i64::from(size.height));
+        (left, top, right, bottom)
+    };
+
+    let reachable = monitors.iter().map(bounds).any(|(l, t, r, b)| {
+        let visible_width = r.min(x + width) - l.max(x);
+        visible_width >= GRIP.0.min(width) && y >= t && y + GRIP.1 <= b
+    });
+    if reachable {
+        return pos;
+    }
+    monitors
+        .iter()
+        .map(bounds)
+        .map(|(l, t, r, b)| (x.min(r - width).max(l), y.min(b - height).max(t)))
+        .min_by_key(|(nx, ny)| (nx - x).pow(2) + (ny - y).pow(2))
+        .map_or(pos, |(nx, ny)| PhysicalPosition::new(nx as i32, ny as i32))
 }
 
 /// How the overlay should come back when it is shown.
@@ -380,36 +447,36 @@ fn apply_capture_exclusion(app: &AppHandle, win: &WebviewWindow, enabled: bool) 
 }
 
 /// Shows the overlay at the position it had when it was hidden (or wherever the user dragged it).
-fn show_overlay(
-    app: &AppHandle,
-    win: &WebviewWindow,
-    always_on_top: bool,
-    click_through: bool,
-    opacity: f32,
-    mode: ShowMode,
-) {
-    let saved = app
-        .state::<AppState>()
-        .last_position
-        .lock()
-        .ok()
-        .and_then(|slot| *slot);
-    if mode == ShowMode::Passive {
-        // Non-focusable while it is mapped: X11 window managers (GNOME/Mutter) then neither focus
-        // it nor flag it "ready"/demanding attention, and on Windows the window gets
-        // WS_EX_NOACTIVATE so showing it does not activate it.
-        let _ = win.set_focusable(false);
-    }
+fn show_overlay(app: &AppHandle, win: &WebviewWindow, cfg: &AppConfig, mode: ShowMode) {
+    let click_through = cfg.click_through;
+    let state = app.state::<AppState>();
+    let this_show = state.show_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let saved = state.last_position.lock().ok().and_then(|slot| *slot);
+    // Non-focusable while it is mapped passively: X11 window managers (GNOME/Mutter) then neither
+    // focus it nor flag it "ready"/demanding attention, and on Windows the window gets
+    // WS_EX_NOACTIVATE so showing it does not activate it. An explicit show may come before a
+    // passive one has made the window focusable again.
+    let _ = win.set_focusable(mode == ShowMode::Activate);
     let _ = win.show();
+    let minimized = win.is_minimized().unwrap_or(false);
     // On GTK, deiconify is also what lets an explicit show actually take focus; a passive show
     // only needs it when the window really was minimized.
-    if mode == ShowMode::Activate || win.is_minimized().unwrap_or(false) {
+    if mode == ShowMode::Activate || minimized {
         let _ = win.unminimize();
     }
-    if let Some(pos) = saved {
-        let _ = win.set_position(pos);
+    // A minimized window goes back to its place by itself, and may have been moved since it was
+    // last hidden.
+    if let Some(pos) = saved.filter(|_| !minimized) {
+        let monitors: Vec<Area> = win
+            .available_monitors()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (*m.position(), *m.size()))
+            .collect();
+        let size = win.inner_size().unwrap_or_default();
+        let _ = win.set_position(reachable_position((pos, size), &monitors));
     }
-    let _ = win.set_always_on_top(always_on_top);
+    let _ = win.set_always_on_top(cfg.always_on_top);
     let _ = win.set_skip_taskbar(true);
     // Re-applied on every show on X11 (input shape may not survive unmap/map). On Windows,
     // tao's set_ignore_cursor_events(false) strips WS_EX_LAYERED and resets LWA_ALPHA, so
@@ -420,7 +487,7 @@ fn show_overlay(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = win.set_ignore_cursor_events(click_through);
-    apply_native_window_opacity(win, opacity);
+    apply_native_window_opacity(win, cfg.clamped_opacity());
     match mode {
         ShowMode::Activate => {
             if !click_through {
@@ -432,15 +499,14 @@ fn show_overlay(
             let win = win.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(PASSIVE_SHOW_NOFOCUS).await;
+                let state = app.state::<AppState>();
+                if state.show_counter.load(Ordering::SeqCst) != this_show {
+                    return; // Shown again since: that show takes care of it.
+                }
                 let _ = win.set_focusable(true);
                 // Changing focusability on Windows makes tao recompute WS_EX_* styles; re-apply
                 // native layered opacity afterwards so WS_EX_LAYERED is never dropped.
-                let current_opacity = app
-                    .state::<AppState>()
-                    .config
-                    .read()
-                    .await
-                    .clamped_opacity();
+                let current_opacity = state.config.read().await.clamped_opacity();
                 apply_native_window_opacity(&win, current_opacity);
             });
         }
@@ -606,10 +672,7 @@ async fn capture_with_hidden_overlay(
             .state::<AppState>()
             .capture_excluded
             .load(Ordering::SeqCst);
-    let was_visible = main_win
-        .as_ref()
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
+    let was_visible = main_win.as_ref().is_some_and(is_on_screen);
     let should_hide = was_visible && !excluded;
     let foreground = if !was_visible || should_hide {
         Some(focus::ForegroundGuard::capture())
@@ -632,14 +695,7 @@ async fn capture_with_hidden_overlay(
 
     if !was_visible || should_hide {
         if let Some(w) = &main_win {
-            show_overlay(
-                app,
-                w,
-                cfg.always_on_top,
-                cfg.click_through,
-                cfg.clamped_opacity(),
-                ShowMode::Passive,
-            );
+            show_overlay(app, w, cfg, ShowMode::Passive);
             #[cfg(target_os = "windows")]
             let overlay_hwnd = w.hwnd().map(|h| h.0 as isize).unwrap_or(0);
             #[cfg(not(target_os = "windows"))]
@@ -864,7 +920,7 @@ pub fn trigger_toggle_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    if win.is_visible().unwrap_or(false) {
+    if is_on_screen(&win) {
         hide_overlay(app, &win);
     } else {
         activate_overlay(app);
@@ -881,25 +937,21 @@ fn activate_overlay(app: &AppHandle) {
     if state.capturing.load(Ordering::SeqCst) {
         return;
     }
-    if win.is_visible().unwrap_or(false) {
+    if is_on_screen(&win) {
         // Showing it puts it back where it was hidden, which is not where it is now.
-        if let (Ok(pos), Ok(mut slot)) = (win.inner_position(), state.last_position.lock()) {
-            *slot = Some(pos);
-        }
+        remember_position(app, &win);
     }
-    let (always_on_top, click_through, opacity) = state
-        .config
-        .try_read()
-        .map(|c| (c.always_on_top, c.click_through, c.clamped_opacity()))
-        .unwrap_or((true, false, 0.85));
-    show_overlay(
-        app,
-        &win,
-        always_on_top,
-        click_through,
-        opacity,
-        ShowMode::Activate,
-    );
+    let cfg = state.config.try_read().map(|cfg| cfg.clone());
+    if let Ok(cfg) = cfg {
+        show_overlay(app, &win, &cfg, ShowMode::Activate);
+        return;
+    }
+    // The settings are just being changed. This can be the main thread, so wait for them elsewhere.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let cfg = app.state::<AppState>().config.read().await.clone();
+        show_overlay(&app, &win, &cfg, ShowMode::Activate);
+    });
 }
 
 pub async fn apply_global_shortcuts(app: &AppHandle, cfg: &AppConfig) {
@@ -985,10 +1037,7 @@ async fn save_config_cmd(
     config.window_opacity = config.clamped_opacity();
     config.ensure_http_token();
     config.ensure_http_port();
-    // An explicit save is the user's decision, so it is written even if the original file could
-    // not be read at startup; afterwards normal saving resumes.
-    state.config_persist.store(true, Ordering::SeqCst);
-    let config = update_config(&state, |c| *c = config).await?;
+    replace_config(&state, &config).await?;
     if let Ok(mut w) = state.config_warning.lock() {
         *w = None;
     }
@@ -1181,6 +1230,17 @@ async fn stop_generation(app: AppHandle, state: tauri::State<'_, AppState>) -> R
     Ok(())
 }
 
+/// Stops the running request and waits until it is gone: that is what kills a running CLI and
+/// removes its temporary screenshots, and ending the program first would leave both behind.
+async fn end_active_request(state: &AppState) {
+    state.request_counter.fetch_add(1, Ordering::SeqCst);
+    let running = state.active_task.lock().await.take();
+    if let Some(task) = running {
+        task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
+}
+
 fn quit_application(app: &AppHandle) {
     // A second request would find no task to wait for and exit while the first is cleaning up.
     if app
@@ -1195,15 +1255,7 @@ fn quit_application(app: &AppHandle) {
     }
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        let state = app_clone.state::<AppState>();
-        // Wait for the aborted task to be dropped: that is what kills a running CLI and removes
-        // its temporary screenshots, and exiting first would leave both behind.
-        state.request_counter.fetch_add(1, Ordering::SeqCst);
-        let running = state.active_task.lock().await.take();
-        if let Some(task) = running {
-            task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
-        }
+        end_active_request(&app_clone.state::<AppState>()).await;
         let _ = app_clone.global_shortcut().unregister_all();
         app_clone.exit(0);
     });
@@ -1212,6 +1264,38 @@ fn quit_application(app: &AppHandle) {
 #[tauri::command]
 async fn quit_app(app: AppHandle) -> Result<(), String> {
     quit_application(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<updates::UpdateInfo>, String> {
+    let proxy = state.config.read().await.active_proxy().to_string();
+    updates::check(&app, &proxy)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Only returns if the update failed: otherwise the new version takes over.
+#[tauri::command]
+async fn install_update(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let proxy = state.config.read().await.active_proxy().to_string();
+    let (update, package) = updates::download(&app, &proxy)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let is_solving =
+        (state.active_task.lock().await.as_ref()).is_some_and(|task| !task.inner().is_finished());
+    end_active_request(&state).await;
+    if is_solving {
+        // Keeps what there is of the answer, in case the installation fails.
+        stop_generation(app.clone(), state).await?;
+    }
+    updates::install(update, package)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    app.request_restart();
     Ok(())
 }
 
@@ -1425,6 +1509,7 @@ pub fn run() {
         registered_hotkeys: Arc::new(RwLock::new(Vec::new())),
         hotkey_warnings: Arc::new(RwLock::new(Vec::new())),
         last_position: std::sync::Mutex::new(None),
+        show_counter: AtomicU64::new(0),
         config_warning: std::sync::Mutex::new(config_warning),
         config_persist: AtomicBool::new(config_persist),
         http_port: http_listener.is_some().then_some(initial_config.http_port),
@@ -1444,6 +1529,7 @@ pub fn run() {
     }
     builder
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -1465,11 +1551,12 @@ pub fn run() {
             preview_window_opacity,
             set_window_opacity,
             set_window_height,
-            resume_auto_height
+            resume_auto_height,
+            check_for_update,
+            install_update
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            let cfg_for_shortcuts = initial_config.clone();
             let port = initial_config.http_port;
 
             if let Some(win) = app.get_webview_window("main") {
@@ -1519,9 +1606,9 @@ pub fn run() {
                 eprintln!("[SSolver] {warning}");
             }
 
-            tauri::async_runtime::spawn(async move {
-                apply_global_shortcuts(&handle, &cfg_for_shortcuts).await;
-            });
+            // Not in the background: the UI asks once, right after it has loaded, which hotkeys
+            // work, and gets no answer before this function has returned.
+            tauri::async_runtime::block_on(apply_global_shortcuts(&handle, &initial_config));
 
             Ok(())
         })
@@ -1535,6 +1622,40 @@ mod tests {
 
     fn mock_shot(label: &str) -> Vec<CapturedImage> {
         vec![CapturedImage::for_test(label)]
+    }
+
+    #[test]
+    fn the_overlay_is_moved_only_when_it_cannot_be_reached() {
+        let area = |x, y, w, h| (PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
+        let left = area(0, 0, 1920, 1080);
+        let right = area(1920, 0, 2560, 1440);
+        let place = |x, y, monitors: &[Area]| {
+            let pos = reachable_position(area(x, y, 520, 700), monitors);
+            (pos.x, pos.y)
+        };
+
+        // On either monitor, across both, and mostly pushed off the screen on purpose.
+        for (x, y) in [
+            (100, 50),
+            (2400, 300),
+            (1700, 80),
+            (-400, 200),
+            (1000, 1000),
+        ] {
+            assert_eq!(place(x, y, &[left, right]), (x, y));
+        }
+        // The right monitor is gone, or was the one to the left of the main one.
+        assert_eq!(place(2400, 300, &[left]), (1400, 300));
+        assert_eq!(place(2400, 1300, &[left]), (1400, 380));
+        assert_eq!(place(-1500, 200, &[left]), (0, 200));
+        // Title bar above the screen, or only its last pixels at the edge.
+        assert_eq!(place(100, -300, &[left]), (100, 0));
+        assert_eq!(place(1900, 100, &[left]), (1400, 100));
+        // Position of a minimized window on Windows; a window larger than the monitor.
+        assert_eq!(place(-32000, -32000, &[left, right]), (0, 0));
+        assert_eq!(place(5000, 5000, &[area(0, 0, 400, 300)]), (0, 0));
+        // Nothing known about the monitors.
+        assert_eq!(place(2400, 300, &[]), (2400, 300));
     }
 
     #[test]

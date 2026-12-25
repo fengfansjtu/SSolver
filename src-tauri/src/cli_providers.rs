@@ -413,19 +413,17 @@ impl CliStream for CodexStreamState {
 
                 // If TextDelta already streamed this item's text before item.completed arrived,
                 // only emit any remaining unstreamed suffix.
-                let delta_buf = &mut self.delta_accumulated[usize::from(is_reasoning)];
-                if !delta_buf.is_empty() && full_text.starts_with(delta_buf.as_str()) {
-                    let suffix = &full_text[delta_buf.len()..];
-                    if !suffix.is_empty() {
-                        on_delta(kind, block.push(suffix));
+                // Either way the item is complete: deltas after it belong to the next one.
+                let streamed =
+                    std::mem::take(&mut self.delta_accumulated[usize::from(is_reasoning)]);
+                match full_text.strip_prefix(streamed.as_str()) {
+                    Some("") => {}
+                    Some(suffix) if !streamed.is_empty() => on_delta(kind, block.push(suffix)),
+                    _ => {
+                        block.start_block();
+                        on_delta(kind, block.push(&full_text));
                     }
-                    delta_buf.clear();
-                    self.emitted_snapshots.insert(key, full_text);
-                    return LineAction::Continue;
                 }
-
-                block.start_block();
-                on_delta(kind, block.push(&full_text));
                 self.emitted_snapshots.insert(key, full_text);
                 LineAction::Continue
             }
@@ -889,6 +887,31 @@ mod tests {
             parse_claude_stream_line(line),
             Some(ClaudeStreamEvent::Error("boom".to_string()))
         );
+    }
+
+    #[test]
+    fn codex_deltas_after_a_complete_message_start_a_new_one() {
+        // The complete text may differ from what its deltas added up to.
+        for (complete, shown) in [
+            ("第一段", "第一段"),
+            ("第一段。", "第一段。"),
+            ("改写后的第一段", "第一段\n\n改写后的第一段"),
+        ] {
+            let mut state = CodexStreamState::default();
+            let mut out = String::new();
+            for line in [
+                r#"{"type":"item.delta","delta":"第一"}"#.to_string(),
+                r#"{"type":"item.delta","delta":"段"}"#.to_string(),
+                format!(
+                    r#"{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{complete}"}}}}"#
+                ),
+                r###"{"type":"item.delta","delta":"## 第"}"###.to_string(),
+                r#"{"type":"item.delta","delta":"二段"}"#.to_string(),
+            ] {
+                state.handle_line(&line, &mut |_, text| out.push_str(&text));
+            }
+            assert_eq!(out, format!("{shown}\n\n## 第二段"));
+        }
     }
 
     #[test]

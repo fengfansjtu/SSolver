@@ -54,6 +54,8 @@ pub struct AppConfig {
     /// When true on Windows 10 (2004+) / 11, applies `WDA_EXCLUDEFROMCAPTURE` so screenshots and
     /// screen recordings ignore the overlay without needing to hide it.
     pub exclude_from_capture: bool,
+    /// Look for a new version at startup and once a day.
+    pub check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -87,11 +89,22 @@ impl Default for AppConfig {
             codex_proxy: String::new(),
             cli_timeout_secs: 600,
             exclude_from_capture: true,
+            check_updates: true,
         }
     }
 }
 
 impl AppConfig {
+    /// The proxy entered for the backend in use.
+    pub fn active_proxy(&self) -> &str {
+        match self.provider.as_str() {
+            "agy_cli" => &self.agy_proxy,
+            "claude_cli" => &self.claude_proxy,
+            "codex_cli" => &self.codex_proxy,
+            _ => &self.api_proxy,
+        }
+    }
+
     /// Fills in a random HTTP API token when none is configured. Returns true if one was generated.
     pub fn ensure_http_token(&mut self) -> bool {
         if self.http_token.trim().len() >= 16 {
@@ -442,6 +455,7 @@ mod tests {
         assert!(cfg.codex_proxy.is_empty());
         assert_eq!(cfg.cli_timeout_secs, 600);
         assert!(cfg.exclude_from_capture);
+        assert!(cfg.check_updates);
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
