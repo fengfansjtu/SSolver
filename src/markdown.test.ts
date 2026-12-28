@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { renderMarkdown } from "./markdown.ts";
+import { renderMarkdown as render } from "./markdown.ts";
+
+const renderMarkdown = (text: string, streaming = false) => render(text, "zh", streaming);
 
 test("raw HTML after an inline code-like tag stays escaped", () => {
   for (const tag of ["code", "pre", "kbd", "script"]) {
@@ -45,4 +47,10 @@ test("ordinary markdown and existing entities render as before", () => {
   assert.equal(renderMarkdown("a < b &lt; c &#39; **粗**").trim(), "<p>a &lt; b &lt; c &#39; <strong>粗</strong></p>");
   assert.match(renderMarkdown("- 项 `x<y`"), /<li>项 <code>x&lt;y<\/code><\/li>/);
   assert.match(renderMarkdown("\\<b\\>"), /&lt;b&gt;/);
+});
+
+test("labels are in the language of the interface", () => {
+  const text = "```cpp\nint x;\n```\n\n![a<b](http://x/y.png)";
+  assert.match(render(text, "zh"), />复制代码<[^]*\[图片: a&lt;b\]/);
+  assert.match(render(text, "en"), />Copy code<[^]*\[Image: a&lt;b\]/);
 });

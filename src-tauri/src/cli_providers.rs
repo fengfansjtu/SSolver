@@ -6,6 +6,7 @@ use crate::cli_process::{
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::AppConfig;
+use crate::i18n::{self, tr};
 use crate::llm::{multi_shot_note, ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
@@ -16,9 +17,21 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 const CLAUDE_LABEL: &str = "Claude Code CLI";
-const CLAUDE_LOGIN_HINT: &str = "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY";
 const CODEX_LABEL: &str = "Codex CLI";
-const CODEX_LOGIN_HINT: &str = "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY";
+
+fn claude_login_hint() -> &'static str {
+    i18n::current().pick(
+        "请先在终端运行 `claude` 完成登录或配置 ANTHROPIC_API_KEY",
+        "run `claude` in a terminal to log in first, or set ANTHROPIC_API_KEY",
+    )
+}
+
+fn codex_login_hint() -> &'static str {
+    i18n::current().pick(
+        "请先在终端运行 `codex login` 完成认证或配置 OPENAI_API_KEY",
+        "run `codex login` in a terminal to log in first, or set OPENAI_API_KEY",
+    )
+}
 
 pub fn build_claude_prompt(
     cfg: &AppConfig,
@@ -27,7 +40,7 @@ pub fn build_claude_prompt(
     user_text: Option<&str>,
 ) -> Result<String> {
     build_cli_prompt(cfg, image_paths, prior_turns, user_text, |paths| {
-        read_files_section("Read", paths)
+        read_files_section(cfg.ui_lang(), "Read", paths)
     })
 }
 
@@ -38,9 +51,12 @@ pub fn build_codex_prompt(
     user_text: Option<&str>,
 ) -> Result<String> {
     build_cli_prompt(cfg, image_paths, prior_turns, user_text, |paths| {
-        format!(
+        let lang = cfg.ui_lang();
+        tr!(
+            in lang,
             "{}题目截图已随本请求通过 --image 参数直接附带，请仔细识别图片中的题目内容，禁止修改任何文件或执行任何 shell 命令，直接按格式输出中文 Markdown 解答。",
-            multi_shot_note(paths.len())
+            "{}The screenshots of the problem are attached to this request with the --image option. Read the problem in them carefully. Do not modify any files or run any shell commands; answer directly in English Markdown, in the format above.",
+            multi_shot_note(lang, paths.len())
         )
     })
 }
@@ -91,7 +107,10 @@ fn extract_claude_error_message(v: &Value) -> String {
     {
         return msg.trim().to_string();
     }
-    "claude CLI 返回未知错误".to_string()
+    tr!(
+        "claude CLI 返回未知错误",
+        "claude CLI returned an unknown error"
+    )
 }
 
 pub fn parse_claude_stream_line(line: &str) -> Option<ClaudeStreamEvent> {
@@ -297,7 +316,12 @@ pub fn parse_codex_stream_line(line: &str) -> Option<CodexStreamEvent> {
                         .and_then(|m| m.as_str())
                 })
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("codex CLI 返回未知错误");
+                .unwrap_or_else(|| {
+                    i18n::current().pick(
+                        "codex CLI 返回未知错误",
+                        "codex CLI returned an unknown error",
+                    )
+                });
             Some(CodexStreamEvent::Notice(msg.trim().to_string()))
         }
         "turn.failed" => {
@@ -307,7 +331,9 @@ pub fn parse_codex_stream_line(line: &str) -> Option<CodexStreamEvent> {
                 .and_then(|m| m.as_str())
                 .or_else(|| v.get("message").and_then(|m| m.as_str()))
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("codex CLI 回合执行失败");
+                .unwrap_or_else(|| {
+                    i18n::current().pick("codex CLI 回合执行失败", "the turn failed")
+                });
             Some(CodexStreamEvent::Error(msg.trim().to_string()))
         }
         "turn.completed" => Some(CodexStreamEvent::TurnCompleted),
@@ -479,7 +505,8 @@ fn parse_codex_models(stdout: &str) -> Vec<CliModelInfo> {
                 .as_array()
                 .is_some_and(|kinds| !kinds.iter().any(|k| k == "image"));
             if text_only {
-                info.label.push_str("（不支持识图）");
+                let note = i18n::current().pick("（不支持识图）", " (no image input)");
+                info.label.push_str(note);
             }
             Some(info)
         })
@@ -497,9 +524,10 @@ fn model_info(id: &Value, label: &Value) -> Option<CliModelInfo> {
 
 fn require_models(cli_label: &str, models: Vec<CliModelInfo>) -> Result<Vec<CliModelInfo>> {
     if models.is_empty() {
-        return Err(anyhow!(
-            "{cli_label} 未返回模型列表，可能是版本过旧，请升级后重试或手动填写模型 ID"
-        ));
+        return Err(anyhow!(tr!(
+            "{cli_label} 未返回模型列表，可能是版本过旧，请升级后重试或手动填写模型 ID",
+            "{cli_label} did not return a list of models. It may be too old: upgrade it and try again, or enter a model ID by hand"
+        )));
     }
     Ok(models)
 }
@@ -521,7 +549,7 @@ pub async fn list_claude_models(configured_path: &str, proxy: &str) -> Result<Ve
         "--no-session-persistence",
     ]);
     let request = Some(CLAUDE_INIT_REQUEST);
-    let stdout = run_cli_query(CLAUDE_LABEL, CLAUDE_LOGIN_HINT, &bin, cmd, request).await?;
+    let stdout = run_cli_query(CLAUDE_LABEL, claude_login_hint(), &bin, cmd, request).await?;
     require_models(CLAUDE_LABEL, parse_claude_models(&stdout))
 }
 
@@ -530,7 +558,7 @@ pub async fn list_codex_models(configured_path: &str, proxy: &str) -> Result<Vec
         .ok_or_else(|| format_cli_missing_error(CODEX_LABEL, configured_path))?;
     let mut cmd = configure_command(&bin, proxy);
     cmd.args(["debug", "models"]);
-    let stdout = run_cli_query(CODEX_LABEL, CODEX_LOGIN_HINT, &bin, cmd, None).await?;
+    let stdout = run_cli_query(CODEX_LABEL, codex_login_hint(), &bin, cmd, None).await?;
     require_models(CODEX_LABEL, parse_codex_models(&stdout))
 }
 
@@ -549,8 +577,19 @@ async fn check_cli_version(
 
     let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
         .await
-        .map_err(|_| anyhow!("执行 {cli_label} --version 超时"))?
-        .with_context(|| format!("启动 {cli_label} 失败: {}", bin.display()))?;
+        .map_err(|_| {
+            anyhow!(tr!(
+                "执行 {cli_label} --version 超时",
+                "{cli_label} --version timed out"
+            ))
+        })?
+        .with_context(|| {
+            tr!(
+                "启动 {cli_label} 失败: {}",
+                "Could not start {cli_label}: {}",
+                bin.display()
+            )
+        })?;
 
     let stdout = decode_output(&output.stdout);
     let stderr = decode_output(&output.stderr);
@@ -561,25 +600,28 @@ async fn check_cli_version(
     };
 
     if !output.status.success() {
-        return Err(anyhow!(
+        return Err(anyhow!(tr!(
             "{cli_label} 返回异常状态 (exit {:?}): {}",
+            "{cli_label} failed (exit {:?}): {}",
             output.status.code(),
             combined.chars().take(220).collect::<String>()
-        ));
+        )));
     }
 
-    let version_line = combined.lines().next().unwrap_or("已就绪").trim();
+    let ready = i18n::current().pick("已就绪", "ready");
+    let version_line = combined.lines().next().unwrap_or(ready).trim();
     let model_note = if model.trim().is_empty() {
-        "默认模型".to_string()
+        tr!("默认模型", "default model")
     } else {
-        format!("模型: {}", model.trim())
+        tr!("模型: {}", "model: {}", model.trim())
     };
     let proxy_note = normalize_proxy_url(proxy)
-        .map(|p| format!("，代理: {p}"))
+        .map(|p| tr!("，代理: {p}", ", proxy: {p}"))
         .unwrap_or_default();
 
-    Ok(format!(
+    Ok(tr!(
         "本机 {cli_label} 可用 ({version_line}) · {model_note} · {}{proxy_note}",
+        "The local {cli_label} works ({version_line}) · {model_note} · {}{proxy_note}",
         bin.display()
     ))
 }
@@ -642,7 +684,7 @@ pub async fn stream_solve_claude(
 
     let run = CliRun {
         label: CLAUDE_LABEL,
-        login_hint: CLAUDE_LOGIN_HINT,
+        login_hint: claude_login_hint(),
         bin: &bin,
         cmd,
         stdin: Some(prompt),
@@ -696,7 +738,7 @@ pub async fn stream_solve_codex(
 
     let run = CliRun {
         label: CODEX_LABEL,
-        login_hint: CODEX_LOGIN_HINT,
+        login_hint: codex_login_hint(),
         bin: &bin,
         cmd,
         stdin: Some(prompt),

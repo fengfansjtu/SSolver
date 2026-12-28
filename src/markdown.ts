@@ -1,3 +1,5 @@
+import { MESSAGES, type Messages } from "./i18n.ts";
+import type { UiLanguage } from "./types";
 import { Marked, type RendererObject, type Tokens } from "marked";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -50,8 +52,6 @@ function normalizeLanguage(lang?: string): string {
   return !hljs.getLanguage(name) && hljs.getLanguage(withoutVersion) ? withoutVersion : name;
 }
 
-export const COPY_CODE_LABEL = "复制代码";
-
 /** Returns the href only when it is a plain http(s) URL; anything else (javascript:, data:, file:...) is dropped. */
 function safeHttpUrl(href: string): string | null {
   try {
@@ -66,7 +66,7 @@ function safeHttpUrl(href: string): string | null {
 // - raw HTML is escaped,
 // - links never navigate the overlay webview: they render as inert text with the URL in a tooltip,
 // - images are never loaded (an external <img> would let the page exfiltrate data).
-const renderer: RendererObject = {
+const createRenderer = (t: Messages): RendererObject => ({
   code({ text, lang }: Tokens.Code): string {
     const normalized = normalizeLanguage(lang);
     const displayLang = (lang || "text").trim() || "text";
@@ -81,7 +81,7 @@ const renderer: RendererObject = {
       <div class="code-block">
         <div class="code-header">
           <span class="code-lang">${escapeHtml(displayLang)}</span>
-          <button type="button" class="copy-code-btn" data-code="${encodedRaw}">${COPY_CODE_LABEL}</button>
+          <button type="button" class="copy-code-btn" data-code="${encodedRaw}">${t.copyCode}</button>
         </div>
         <pre><code class="hljs language-${escapeHtml(normalized)}">${highlighted}</code></pre>
       </div>
@@ -105,15 +105,17 @@ const renderer: RendererObject = {
   },
   image({ href, text }: Tokens.Image): string {
     const label = (text || href || "").trim();
-    return `<span class="md-image-placeholder">[图片${label ? `: ${escapeHtml(label)}` : ""}]</span>`;
+    return `<span class="md-image-placeholder">${escapeHtml(t.image(label))}</span>`;
   },
-};
-
-const markedInstance = new Marked({
-  gfm: true,
-  breaks: true,
 });
-markedInstance.use({ renderer });
+
+function createMarked(language: UiLanguage): Marked {
+  const marked = new Marked({ gfm: true, breaks: true });
+  marked.use({ renderer: createRenderer(MESSAGES[language]) });
+  return marked;
+}
+
+const MARKED: Record<UiLanguage, Marked> = { zh: createMarked("zh"), en: createMarked("en") };
 
 /** Splits off a trailing unclosed fenced code block while streaming so highlight.js only runs
  *  on completed blocks, avoiding repeated full-block highlighting every 80ms. */
@@ -140,12 +142,18 @@ function splitTrailingUnclosedFence(text: string): { prefix: string; openLang: s
   };
 }
 
-export function renderMarkdown(markdownText: string, streaming = false): string {
+/** `uiLanguage` is the one of the labels that are added, such as on the copy buttons. */
+export function renderMarkdown(
+  markdownText: string,
+  uiLanguage: UiLanguage,
+  streaming = false,
+): string {
   if (!markdownText) return "";
+  const marked = MARKED[uiLanguage];
   if (streaming) {
     const split = splitTrailingUnclosedFence(markdownText);
     if (split) {
-      const prefixHtml = split.prefix ? (markedInstance.parse(split.prefix) as string) : "";
+      const prefixHtml = split.prefix ? (marked.parse(split.prefix) as string) : "";
       const displayLang = split.openLang || "text";
       const escapedBody = escapeHtml(split.openBody);
       return `${prefixHtml}
@@ -158,5 +166,5 @@ export function renderMarkdown(markdownText: string, streaming = false): string 
       `;
     }
   }
-  return markedInstance.parse(markdownText) as string;
+  return marked.parse(markdownText) as string;
 }

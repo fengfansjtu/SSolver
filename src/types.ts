@@ -1,3 +1,5 @@
+export type UiLanguage = "zh" | "en";
+
 export interface AppConfig {
   api_base_url: string;
   api_key: string;
@@ -28,6 +30,8 @@ export interface AppConfig {
   cli_timeout_secs: number;
   exclude_from_capture: boolean;
   check_updates: boolean;
+  /** Language of the interface and of the answers; `language` is the programming language. */
+  ui_language: "auto" | UiLanguage | string;
 }
 
 export type CliProvider = "agy_cli" | "claude_cli" | "codex_cli";
@@ -43,6 +47,7 @@ export interface SessionInfo {
   session_type: string;
   desktop: string;
   global_shortcut_supported: boolean;
+  /** What the hotkeys that work are for: "solve", "append", "toggle", "click_through". */
   registered_hotkeys: string[];
   hotkey_warnings: string[];
   /** Port the local HTTP API listens on right now; null if it could not be opened. */
@@ -56,6 +61,8 @@ export interface SessionInfo {
   claude_resolved_path: string | null;
   codex_available: boolean;
   codex_resolved_path: string | null;
+  /** The language in use, whatever the setting says. */
+  ui_language: UiLanguage;
 }
 
 /** A released version that is newer than the running one. */
@@ -112,7 +119,7 @@ export interface ConversationTurn {
 /** Snapshot of the current question's screenshots and conversation turns ("shots-updated"); `version` only grows. */
 export interface ShotsUpdatedEvent {
   version: number;
-  /** Screenshots for the current question; "重生成" and language switches re-send these, and append/follow-up keeps them. */
+  /** Screenshots for the current question; "Regenerate" and language switches re-send these, and append/follow-up keeps them. */
   solved: ShotPreview[];
   /** Completed turns prior to the active turn. */
   history: ConversationTurn[];

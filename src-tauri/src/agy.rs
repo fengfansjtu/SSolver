@@ -6,6 +6,7 @@ use crate::cli_process::{
 };
 use crate::cli_prompt::{build_cli_prompt, read_files_section};
 use crate::config::{write_private, AppConfig};
+use crate::i18n::{self, tr};
 use crate::llm::{ConversationTurn, DeltaKind};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
@@ -13,7 +14,13 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 
 const AGY_LABEL: &str = "agy CLI";
-const AGY_LOGIN_HINT: &str = "请先在终端运行 `agy login` 完成认证";
+
+fn agy_login_hint() -> &'static str {
+    i18n::current().pick(
+        "请先在终端运行 `agy login` 完成认证",
+        "run `agy login` in a terminal to log in first",
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyStreamEvent {
@@ -107,7 +114,12 @@ pub fn parse_agy_stream_line(raw_line: &str) -> Option<AgyStreamEvent> {
                     .and_then(|e| e.as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("agy CLI 返回状态: {status}"));
+                    .unwrap_or_else(|| {
+                        tr!(
+                            "agy CLI 返回状态: {status}",
+                            "agy CLI returned status {status}"
+                        )
+                    });
                 Some(AgyStreamEvent::Error(err))
             } else {
                 let final_resp = res
@@ -124,39 +136,50 @@ pub fn parse_agy_stream_line(raw_line: &str) -> Option<AgyStreamEvent> {
 
 pub async fn list_agy_models(configured_path: &str, proxy: &str) -> Result<Vec<CliModelInfo>> {
     let bin = resolve_agy_binary(configured_path).ok_or_else(|| {
-        anyhow!("未找到本机 agy CLI（请确认已安装 Antigravity CLI 或填写正确的可执行文件路径）")
+        anyhow!(tr!(
+            "未找到本机 agy CLI（请确认已安装 Antigravity CLI 或填写正确的可执行文件路径）",
+            "Local agy CLI not found (make sure the Antigravity CLI is installed, or enter the correct path of the executable)"
+        ))
     })?;
 
     let mut cmd = configure_command(&bin, proxy);
     cmd.arg("models");
-    let stdout = run_cli_query(AGY_LABEL, AGY_LOGIN_HINT, &bin, cmd, None).await?;
+    let stdout = run_cli_query(AGY_LABEL, agy_login_hint(), &bin, cmd, None).await?;
 
     let models = parse_agy_models_output(&stdout);
     if models.is_empty() {
-        return Err(anyhow!(
-            "agy models 未返回任何可用模型，请确认已完成 `agy login` 认证"
-        ));
+        return Err(anyhow!(tr!(
+            "agy models 未返回任何可用模型，请确认已完成 `agy login` 认证",
+            "agy models did not return any models; make sure you have logged in with `agy login`"
+        )));
     }
 
     Ok(models)
 }
 
 pub async fn test_agy_connection(cfg: &AppConfig) -> Result<String> {
-    let bin = resolve_agy_binary(&cfg.agy_cli_path)
-        .ok_or_else(|| anyhow!("未找到本机 agy CLI（当前路径配置：{}）", cfg.agy_cli_path))?;
+    let bin = resolve_agy_binary(&cfg.agy_cli_path).ok_or_else(|| {
+        anyhow!(tr!(
+            "未找到本机 agy CLI（当前路径配置：{}）",
+            "Local agy CLI not found (configured path: {})",
+            cfg.agy_cli_path
+        ))
+    })?;
     let models = list_agy_models(&cfg.agy_cli_path, &cfg.agy_proxy).await?;
     let selected = cfg.agy_model.trim();
     if !selected.is_empty() && !models.iter().any(|m| m.id == selected) {
-        return Err(anyhow!(
+        return Err(anyhow!(tr!(
             "本机 agy CLI 可用 ({})，但未找到所选模型「{selected}」，请点击「刷新列表」重新选择",
+            "The local agy CLI works ({}), but it does not have the selected model \"{selected}\". Click \"Refresh\" and choose another one",
             bin.display()
-        ));
+        )));
     }
     let proxy_note = normalize_proxy_url(&cfg.agy_proxy)
-        .map(|p| format!("，代理: {p}"))
+        .map(|p| tr!("，代理: {p}", ", proxy: {p}"))
         .unwrap_or_default();
-    Ok(format!(
+    Ok(tr!(
         "本机 agy CLI 可用 ({})，已获取 {} 个模型{proxy_note}",
+        "The local agy CLI works ({}), models found: {}{proxy_note}",
         bin.display(),
         models.len()
     ))
@@ -169,7 +192,7 @@ pub fn build_agy_prompt(
     user_text: Option<&str>,
 ) -> Result<String> {
     build_cli_prompt(cfg, image_paths, prior_turns, user_text, |paths| {
-        read_files_section("read_file", paths)
+        read_files_section(cfg.ui_lang(), "read_file", paths)
     })
 }
 
@@ -249,8 +272,12 @@ pub async fn stream_solve_agy(
     let (tmp_dir, image_paths) = write_temp_screenshots("agy", screenshots)?;
     let prompt = build_agy_prompt(cfg, &image_paths, prior_turns, user_text)?;
     let settings = tmp_dir.path().join("agy_settings.json");
-    write_private(&settings, restricted_settings().to_string().as_bytes())
-        .context("写入 agy 临时设置失败")?;
+    write_private(&settings, restricted_settings().to_string().as_bytes()).with_context(|| {
+        tr!(
+            "写入 agy 临时设置失败",
+            "Could not write the temporary agy settings"
+        )
+    })?;
 
     let mut cmd = configure_command(&bin, &cfg.agy_proxy);
     cmd.current_dir(tmp_dir.path())
@@ -276,7 +303,7 @@ pub async fn stream_solve_agy(
 
     let run = CliRun {
         label: AGY_LABEL,
-        login_hint: AGY_LOGIN_HINT,
+        login_hint: agy_login_hint(),
         bin: &bin,
         cmd,
         // Not an argument: other users can read those, their length is limited, and Windows does

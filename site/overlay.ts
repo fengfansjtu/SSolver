@@ -10,13 +10,13 @@ import type {
   SolveStatusEvent,
 } from "../src/types";
 import { FALLBACK_CLI_MODELS, type CliProvider } from "../src/types";
+import { rememberUiLanguage } from "../src/i18n";
 import { reply, solution, type Locale } from "./answers";
 
 const host = window.parent.demoHost;
 if (!host) throw new Error("overlay.html only works inside the website's demo");
 
-/** Language of the answers. The interface of SSolver itself is Chinese only. */
-const locale: Locale = new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh";
+const pageLocale: Locale = new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh";
 
 const CHUNK_MS = 30;
 const CHUNK_CHARS = 5;
@@ -35,7 +35,7 @@ let config: AppConfig = {
   hotkey_toggle: "Alt+Shift+H",
   hotkey_click_through: "Alt+Shift+T",
   http_port: 18765,
-  extra_instruction: locale === "en" ? "Answer in English." : "",
+  extra_instruction: "",
   always_on_top: true,
   // On a phone the overlay always lies on the text of the problem, which would shine through.
   window_opacity: window.innerWidth < 440 ? 1 : 0.94,
@@ -54,14 +54,21 @@ let config: AppConfig = {
   cli_timeout_secs: 600,
   exclude_from_capture: true,
   check_updates: false,
+  ui_language: "auto",
 };
 
-const sessionInfo: SessionInfo = {
-  os: "网页演示",
+/** Language of the interface and the answers; the "system" is the page around the demo. */
+function uiLanguage(): Locale {
+  const chosen = config.ui_language;
+  return chosen === "zh" || chosen === "en" ? chosen : pageLocale;
+}
+
+const sessionInfo = (): SessionInfo => ({
+  os: uiLanguage() === "en" ? "Web demo" : "网页演示",
   session_type: "browser",
   desktop: "demo",
   global_shortcut_supported: true,
-  registered_hotkeys: ["鼠标穿透: Alt+Shift+T"],
+  registered_hotkeys: ["click_through"],
   hotkey_warnings: [],
   http_port: 18765,
   config_path: "~/.config/ssolver/config.json",
@@ -73,7 +80,8 @@ const sessionInfo: SessionInfo = {
   claude_resolved_path: "/usr/local/bin/claude",
   codex_available: true,
   codex_resolved_path: "/usr/local/bin/codex",
-};
+  ui_language: uiLanguage(),
+});
 
 // --- Events -------------------------------------------------------------------------------------
 
@@ -122,7 +130,7 @@ function sendShots() {
     thumbnail_url: thumbnail(i + 1),
     width: 1920,
     height: 1080,
-    monitor_label: "演示屏幕",
+    monitor_label: uiLanguage() === "en" ? "Demo screen" : "演示屏幕",
   }));
   const payload: ShotsUpdatedEvent = {
     version: ++shotsVersion,
@@ -166,7 +174,7 @@ function stream(text: string) {
 }
 
 function answerCurrent() {
-  stream(question === null ? solution(shots, config.language, locale) : reply(question, locale));
+  stream(question === null ? solution(shots, config.language, uiLanguage()) : reply(question, uiLanguage()));
 }
 
 async function capture(count: number) {
@@ -243,7 +251,7 @@ async function invoke(command: string, args: any = {}): Promise<unknown> {
     case "get_config":
       return config;
     case "get_session_info":
-      return sessionInfo;
+      return sessionInfo();
     case "capture_and_solve":
       solve();
       return null;
@@ -268,7 +276,7 @@ async function invoke(command: string, args: any = {}): Promise<unknown> {
       const saved: AppConfig = args.config;
       if (saved.click_through !== config.click_through) setClickThrough(saved.click_through);
       config = saved;
-      return sessionInfo;
+      return sessionInfo();
     }
     case "switch_provider":
       config = { ...config, provider: args.provider };
@@ -296,7 +304,7 @@ async function invoke(command: string, args: any = {}): Promise<unknown> {
     case "list_cli_models":
       return FALLBACK_CLI_MODELS[args.provider as CliProvider];
     case "test_api_connection":
-      throw locale === "en"
+      throw uiLanguage() === "en"
         ? "This demo has no model behind it. Install SSolver to test a connection."
         : "网页演示没有接入模型，安装后才能测试连接。";
     default:
@@ -329,5 +337,8 @@ Object.defineProperty(window.screen, "availHeight", { get: () => host.maxHeight(
 window.addEventListener("keydown", (e) => {
   if (host.hotkey(e)) e.preventDefault();
 });
+
+// Both pages share their storage, and the other one may have been open before.
+rememberUiLanguage(uiLanguage());
 
 void import("../src/main");

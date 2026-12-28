@@ -260,7 +260,7 @@ const NO_MODEL: Record<Locale, string> = {
 `,
   en: `This is a demo on a web page with no model behind it, so it cannot answer that.
 
-Install SSolver and choose a model backend in the settings (设置) to ask your own questions here.
+Install SSolver and choose a model backend in the settings to ask your own questions here.
 `,
 };
 

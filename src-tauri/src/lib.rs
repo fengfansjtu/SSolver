@@ -7,6 +7,7 @@ pub mod cli_providers;
 pub mod config;
 pub mod focus;
 pub mod http_api;
+mod i18n;
 pub mod llm;
 pub mod updates;
 
@@ -17,7 +18,8 @@ use config::{
     config_file_path, detect_desktop_env, detect_session_type, load_config, save_config, AppConfig,
     LoadedConfig, SessionInfo,
 };
-use http_api::{bind_local, spawn_http_server, ActionDispatcher, HttpState};
+use http_api::{bind_local, spawn_http_server, ActionDispatcher, BindError, HttpState};
+use i18n::tr;
 use llm::ConversationTurn;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -244,7 +246,7 @@ pub struct AppState {
     /// Port the local HTTP API listens on; None if it could not be opened, see `http_warning`.
     pub http_port: Option<u16>,
     /// Set when the local HTTP API could not be started, shown in the UI.
-    pub http_warning: Option<String>,
+    pub http_warning: Option<BindError>,
     pub auto_height: std::sync::Mutex<AutoHeight>,
     /// True when Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` succeeded on the overlay.
     pub capture_excluded: Arc<AtomicBool>,
@@ -278,7 +280,8 @@ async fn replace_config(state: &AppState, config: &AppConfig) -> Result<(), Stri
 }
 
 fn write_config(config: &AppConfig) -> Result<(), String> {
-    save_config(config).map_err(|e| format!("保存配置失败：{e:#}"))
+    save_config(config)
+        .map_err(|e| tr!("保存配置失败：{e:#}", "Could not save the settings: {e:#}"))
 }
 
 fn emit_status(
@@ -518,8 +521,12 @@ async fn set_click_through_state(app: &AppHandle, enabled: bool) -> Result<(), S
     let state = app.state::<AppState>();
     let cfg = update_config(&state, |c| c.click_through = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
-        win.set_ignore_cursor_events(enabled)
-            .map_err(|e| format!("设置鼠标穿透失败: {e}"))?;
+        win.set_ignore_cursor_events(enabled).map_err(|e| {
+            tr!(
+                "设置鼠标穿透失败: {e}",
+                "Could not change click-through: {e}"
+            )
+        })?;
         apply_native_window_opacity(&win, cfg.clamped_opacity());
     }
     let _ = app.emit("click-through-changed", ClickThroughPayload { enabled });
@@ -648,8 +655,9 @@ fn is_current_request(state: &AppState, id: u64) -> bool {
 
 fn port_change_warning(listening: Option<u16>, configured: u16) -> Option<String> {
     let current = listening.filter(|port| *port != configured)?;
-    Some(format!(
-        "HTTP 端口已改为 {configured}，重启 SSolver 后生效；在此之前接口仍在端口 {current}"
+    Some(tr!(
+        "HTTP 端口已改为 {configured}，重启 SSolver 后生效；在此之前接口仍在端口 {current}",
+        "The HTTP port was changed to {configured}. Restart SSolver to use it; until then the API stays on port {current}"
     ))
 }
 
@@ -863,18 +871,15 @@ async fn capture_and_dispatch(app: AppHandle, append: bool) {
         Err(err) => {
             drop(capture_guard);
             if is_current_request(&state, req_id) {
-                let prefix = if append {
-                    "追加截屏失败"
+                let message = if append {
+                    tr!(
+                        "追加截屏失败：{err:#}",
+                        "Could not add a screenshot: {err:#}"
+                    )
                 } else {
-                    "截屏失败"
+                    tr!("截屏失败：{err:#}", "Could not capture the screen: {err:#}")
                 };
-                emit_status(
-                    &app,
-                    req_id,
-                    "error",
-                    &cfg.language,
-                    Some(format!("{prefix}：{err:#}")),
-                );
+                emit_status(&app, req_id, "error", &cfg.language, Some(message));
             }
             return;
         }
@@ -960,22 +965,38 @@ pub async fn apply_global_shortcuts(app: &AppHandle, cfg: &AppConfig) {
     let mut warnings = Vec::new();
 
     if let Err(e) = app.global_shortcut().unregister_all() {
-        warnings.push(format!("注销旧快捷键失败: {e}"));
+        warnings.push(tr!(
+            "注销旧快捷键失败: {e}",
+            "Could not release the previous hotkeys: {e}"
+        ));
     }
 
     let session = detect_session_type();
     if session == "wayland" {
-        warnings.push(format!(
+        warnings.push(tr!(
             "当前为 Wayland 会话，桌面安全策略会拦截后台全局快捷键；请在系统快捷键设置绑定 {}",
+            "This is a Wayland session, which does not let background programs use global hotkeys. In the shortcut settings of your system, bind a key to {}",
             wayland_hint(cfg)
         ));
     }
 
     let bindings = [
-        ("全屏解题", cfg.hotkey_solve.trim(), "solve"),
-        ("追加截屏", cfg.hotkey_append.trim(), "append"),
-        ("显示/隐藏", cfg.hotkey_toggle.trim(), "toggle"),
-        ("鼠标穿透", cfg.hotkey_click_through.trim(), "click_through"),
+        (tr!("全屏解题", "solve"), cfg.hotkey_solve.trim(), "solve"),
+        (
+            tr!("追加截屏", "add a screenshot"),
+            cfg.hotkey_append.trim(),
+            "append",
+        ),
+        (
+            tr!("显示/隐藏", "show / hide"),
+            cfg.hotkey_toggle.trim(),
+            "toggle",
+        ),
+        (
+            tr!("鼠标穿透", "click-through"),
+            cfg.hotkey_click_through.trim(),
+            "click_through",
+        ),
     ];
 
     for (label, shortcut_str, action) in bindings {
@@ -1014,8 +1035,11 @@ pub async fn apply_global_shortcuts(app: &AppHandle, cfg: &AppConfig) {
                 });
 
         match res {
-            Ok(()) => registered.push(format!("{label}: {shortcut_str}")),
-            Err(e) => warnings.push(format!("快捷键 {shortcut_str} ({label}) 注册失败: {e}")),
+            Ok(()) => registered.push(action.to_string()),
+            Err(e) => warnings.push(tr!(
+                "快捷键 {shortcut_str} ({label}) 注册失败: {e}",
+                "Could not register the hotkey {shortcut_str} ({label}): {e}"
+            )),
         }
     }
 
@@ -1053,6 +1077,10 @@ async fn save_config_cmd(
             enabled: config.click_through,
         },
     );
+    i18n::set_current(config.ui_lang());
+    if let Some(menu) = app.try_state::<TrayMenu>() {
+        menu.translate();
+    }
     apply_global_shortcuts(&app, &config).await;
     get_session_info(state).await
 }
@@ -1066,7 +1094,7 @@ async fn set_always_on_top(
     let cfg = update_config(&state, |c| c.always_on_top = enabled).await?;
     if let Some(win) = app.get_webview_window("main") {
         win.set_always_on_top(enabled)
-            .map_err(|e| format!("设置置顶失败: {e}"))?;
+            .map_err(|e| tr!("设置置顶失败: {e}", "Could not change always-on-top: {e}"))?;
         apply_native_window_opacity(&win, cfg.clamped_opacity());
     }
     Ok(())
@@ -1108,7 +1136,7 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
     let session_type = detect_session_type();
     let registered = state.registered_hotkeys.read().await.clone();
     let mut warnings = state.hotkey_warnings.read().await.clone();
-    warnings.extend(state.http_warning.clone());
+    warnings.extend(state.http_warning.as_ref().map(ToString::to_string));
     warnings.extend(port_change_warning(state.http_port, cfg.http_port));
     let has_env = !std::env::var("OPENAI_API_KEY")
         .unwrap_or_default()
@@ -1142,6 +1170,7 @@ async fn get_session_info(state: tauri::State<'_, AppState>) -> Result<SessionIn
         claude_resolved_path,
         codex_available,
         codex_resolved_path,
+        ui_language: cfg.ui_lang().code().to_string(),
     })
 }
 
@@ -1196,7 +1225,7 @@ async fn submit_text_prompt(
 ) -> Result<(), String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
-        return Err("请输入题目或追问内容".to_string());
+        return Err(tr!("请输入题目或追问内容", "Enter a problem or a question"));
     }
     let cfg = state.config.read().await.clone();
 
@@ -1299,26 +1328,44 @@ async fn install_update(app: AppHandle, state: tauri::State<'_, AppState>) -> Re
     Ok(())
 }
 
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let toggle_i = MenuItem::with_id(app, "toggle", "显示 / 隐藏浮窗", true, None::<&str>)?;
-    let solve_i = MenuItem::with_id(app, "solve", "全屏解题", true, None::<&str>)?;
-    let append_i = MenuItem::with_id(app, "append", "追加后续截图", true, None::<&str>)?;
-    let click_through_i =
-        MenuItem::with_id(app, "click_through", "切换鼠标穿透", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let quit_i = MenuItem::with_id(app, "quit", "彻底退出 SSolver", true, None::<&str>)?;
+/// The entries of the tray menu, kept to change their language.
+struct TrayMenu(Vec<MenuItem<tauri::Wry>>);
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &toggle_i,
-            &solve_i,
-            &append_i,
-            &click_through_i,
-            &sep,
-            &quit_i,
-        ],
-    )?;
+const TRAY_ACTIONS: [&str; 5] = ["toggle", "solve", "append", "click_through", "quit"];
+
+fn tray_label(action: &str) -> &'static str {
+    let lang = i18n::current();
+    match action {
+        "toggle" => lang.pick("显示 / 隐藏浮窗", "Show / hide the overlay"),
+        "solve" => lang.pick("全屏解题", "Solve the screen"),
+        "append" => lang.pick("追加后续截图", "Add a screenshot"),
+        "click_through" => lang.pick("切换鼠标穿透", "Turn click-through on / off"),
+        _ => lang.pick("彻底退出 SSolver", "Quit SSolver"),
+    }
+}
+
+impl TrayMenu {
+    fn translate(&self) {
+        for (item, action) in self.0.iter().zip(TRAY_ACTIONS) {
+            if let Err(e) = item.set_text(tray_label(action)) {
+                eprintln!("[SSolver] Failed to translate the tray menu: {e}");
+            }
+        }
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let menu = Menu::new(app)?;
+    let mut items = Vec::new();
+    for action in TRAY_ACTIONS {
+        if action == "quit" {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        let item = MenuItem::with_id(app, action, tray_label(action), true, None::<&str>)?;
+        menu.append(&item)?;
+        items.push(item);
+    }
+    app.manage(TrayMenu(items));
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
@@ -1395,7 +1442,12 @@ async fn list_cli_models(
         "agy_cli" => agy::list_agy_models(&cli_path, &proxy).await,
         "claude_cli" => cli_providers::list_claude_models(&cli_path, &proxy).await,
         "codex_cli" => cli_providers::list_codex_models(&cli_path, &proxy).await,
-        other => return Err(format!("后端 {other} 不支持获取模型列表")),
+        other => {
+            return Err(tr!(
+                "后端 {other} 不支持获取模型列表",
+                "The backend {other} cannot list its models"
+            ))
+        }
     };
     res.map_err(|e| format!("{e:#}"))
 }
@@ -1452,7 +1504,12 @@ async fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
         cur_w, target_h,
     )))
-    .map_err(|e| format!("调整窗口高度失败: {e}"))?;
+    .map_err(|e| {
+        tr!(
+            "调整窗口高度失败: {e}",
+            "Could not change the height of the window: {e}"
+        )
+    })?;
     Ok(())
 }
 
@@ -1480,6 +1537,7 @@ pub fn run() {
         warning: config_warning,
         persist: config_persist,
     } = load_config();
+    i18n::set_current(initial_config.ui_lang());
     if config_warning.is_some() {
         eprintln!(
             "[SSolver] {}",
@@ -1590,7 +1648,7 @@ pub fn run() {
             }
 
             if let Err(e) = setup_tray(app) {
-                eprintln!("[SSolver] 初始化系统托盘失败: {e}");
+                eprintln!("[SSolver] Failed to set up the system tray: {e}");
             }
 
             if let Some(listener) = http_listener {

@@ -237,6 +237,13 @@ button.btn-pinned {
   margin: 0;
 }
 
+/* Leaves some room at the smallest width, where the English buttons take up nearly the whole row. */
+@media (max-width: 479px) {
+  .opacity-slider {
+    width: 44px;
+  }
+}
+
 .opacity-label {
   font-size: 11px;
   color: var(--text-muted);
@@ -434,8 +441,14 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   font-size: 12.5px;
+}
+
+/* With several CLIs installed there are too many buttons for the text to fit next to them. */
+.api-callout > span {
+  flex: 1 1 200px;
 }
 
 /* Markdown output */
@@ -806,6 +819,6 @@ kbd {
 .callout-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  flex-shrink: 0;
 }

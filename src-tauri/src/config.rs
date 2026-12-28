@@ -1,3 +1,4 @@
+use crate::i18n::{tr, Lang};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -56,6 +57,16 @@ pub struct AppConfig {
     pub exclude_from_capture: bool,
     /// Look for a new version at startup and once a day.
     pub check_updates: bool,
+    /// Language of the interface and of the answers: `"zh"`, `"en"` or `"auto"` (as the system).
+    /// (`language` is the programming language.)
+    #[serde(default = "ui_language_before_the_setting")]
+    pub ui_language: String,
+}
+
+/// For the config files of releases that only spoke Chinese: whoever used those should not find
+/// another language after an update because of the system's.
+fn ui_language_before_the_setting() -> String {
+    "zh".to_string()
 }
 
 impl Default for AppConfig {
@@ -90,11 +101,16 @@ impl Default for AppConfig {
             cli_timeout_secs: 600,
             exclude_from_capture: true,
             check_updates: true,
+            ui_language: "auto".to_string(),
         }
     }
 }
 
 impl AppConfig {
+    pub fn ui_lang(&self) -> Lang {
+        Lang::from_setting(&self.ui_language)
+    }
+
     /// The proxy entered for the backend in use.
     pub fn active_proxy(&self) -> &str {
         match self.provider.as_str() {
@@ -148,6 +164,7 @@ pub struct SessionInfo {
     pub session_type: String,
     pub desktop: String,
     pub global_shortcut_supported: bool,
+    /// What the hotkeys that work are for: `solve`, `append`, `toggle`, `click_through`.
     pub registered_hotkeys: Vec<String>,
     pub hotkey_warnings: Vec<String>,
     /// Port the local HTTP API listens on, which is not the configured one until a restart; None if
@@ -163,6 +180,8 @@ pub struct SessionInfo {
     pub claude_resolved_path: Option<String>,
     pub codex_available: bool,
     pub codex_resolved_path: Option<String>,
+    /// The language in use, `"zh"` or `"en"`: what the `ui_language` setting comes down to.
+    pub ui_language: String,
 }
 
 /// 128-bit hex token. `RandomState` keys are seeded from the OS RNG, which is plenty for a
@@ -236,12 +255,15 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
             };
         }
         Err(e) => {
+            let config = AppConfig::default();
             return LoadedConfig {
-                config: AppConfig::default(),
-                warning: Some(format!(
+                warning: Some(tr!(
+                    in config.ui_lang(),
                     "读取配置文件 {} 失败（{e}），本次以默认设置运行。在你手动「保存配置」之前不会写回该文件，以免覆盖原配置。",
+                    "Could not read the config file {} ({e}), so SSolver is running with the default settings. The file will not be written until you click \"Save\" in the settings, so that it is not overwritten by accident.",
                     path.display()
                 )),
+                config,
                 persist: false,
             };
         }
@@ -264,32 +286,45 @@ pub fn load_config_from(path: &Path) -> LoadedConfig {
     // Parse failure: keep a byte-exact backup, then recover every field that is still valid.
     let backup = backup_path(path);
     let (config, dropped) = salvage_config(text);
+    let lang = config.ui_lang();
     match write_private(&backup, &bytes) {
         Ok(()) => {
             // The original is safe in the backup, so write the repaired config back once: the next
             // launch then reads a valid file instead of backing up and warning all over again.
             let repaired = match save_config_to(path, &config) {
                 Ok(()) => String::new(),
-                Err(e) => format!("（写回修复后的配置失败：{e:#}，下次启动仍会提示）"),
+                Err(e) => tr!(
+                    in lang,
+                    "（写回修复后的配置失败：{e:#}，下次启动仍会提示）",
+                    " (Could not write the repaired config back: {e:#}. This message will come up again at the next start.)"
+                ),
+            };
+            let dropped = match dropped {
+                Dropped::Everything => tr!(
+                    in lang,
+                    "全部（文件不是有效的 JSON 对象）",
+                    "all of them (the file is not a valid JSON object)"
+                ),
+                Dropped::Fields(names) if names.is_empty() => lang.pick("无", "none").to_string(),
+                Dropped::Fields(names) => names.join(lang.pick("、", ", ")),
             };
             LoadedConfig {
                 config,
-                warning: Some(format!(
-                    "配置文件解析失败（{parse_err}）。原文件已备份到 {}；已保留可识别的设置，以下字段恢复为默认值：{}{repaired}",
-                    backup.display(),
-                    if dropped.is_empty() {
-                        "无".to_string()
-                    } else {
-                        dropped.join("、")
-                    }
+                warning: Some(tr!(
+                    in lang,
+                    "配置文件解析失败（{parse_err}）。原文件已备份到 {}；已保留可识别的设置，以下字段恢复为默认值：{dropped}{repaired}",
+                    "Could not parse the config file ({parse_err}). The original was backed up to {}. All settings that could be read were kept; these were reset to their defaults: {dropped}{repaired}",
+                    backup.display()
                 )),
                 persist: true,
             }
         }
         Err(e) => LoadedConfig {
             config,
-            warning: Some(format!(
+            warning: Some(tr!(
+                in lang,
                 "配置文件解析失败（{parse_err}），且备份到 {} 失败（{e}）。本次不会自动写回配置文件。",
+                "Could not parse the config file ({parse_err}) or back it up to {} ({e}). It will not be written automatically this time.",
                 backup.display()
             )),
             persist: false,
@@ -309,18 +344,26 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.broken-{secs}.bak"))
 }
 
+/// The settings of a broken config file that could not be kept.
+#[derive(Debug, PartialEq)]
+pub enum Dropped {
+    Everything,
+    Fields(Vec<String>),
+}
+
 /// Starts from the defaults and applies each top-level field of `text` that still deserializes,
 /// so one bad value (e.g. `"http_port": "abc"`) does not wipe the API key, model and language.
 /// Returns the recovered config and the names of the fields that had to be dropped.
-pub fn salvage_config(text: &str) -> (AppConfig, Vec<String>) {
+pub fn salvage_config(text: &str) -> (AppConfig, Dropped) {
     use serde_json::Value;
     let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
-        return (
-            AppConfig::default(),
-            vec!["全部（文件不是有效的 JSON 对象）".to_string()],
-        );
+        return (AppConfig::default(), Dropped::Everything);
     };
-    let mut merged = serde_json::to_value(AppConfig::default()).unwrap_or(Value::Null);
+    let mut defaults = AppConfig::default();
+    if !fields.contains_key("ui_language") {
+        defaults.ui_language = ui_language_before_the_setting();
+    }
+    let mut merged = serde_json::to_value(defaults).unwrap_or(Value::Null);
     let mut dropped = Vec::new();
     for (key, value) in fields {
         let mut trial = merged.clone();
@@ -333,7 +376,8 @@ pub fn salvage_config(text: &str) -> (AppConfig, Vec<String>) {
             dropped.push(key);
         }
     }
-    (serde_json::from_value(merged).unwrap_or_default(), dropped)
+    let config = serde_json::from_value(merged).unwrap_or_default();
+    (config, Dropped::Fields(dropped))
 }
 
 /// Writes a file only the current user can read (on Unix; on Windows the user's profile already is),
@@ -458,6 +502,28 @@ mod tests {
         assert!(cfg.check_updates);
     }
 
+    #[test]
+    fn configs_from_before_the_language_setting_stay_chinese() {
+        assert_eq!(AppConfig::default().ui_language, "auto");
+        let load = |text: &str| {
+            let dir = temp_dir("language");
+            let path = dir.join("config.json");
+            fs::write(&path, text).unwrap();
+            let config = load_config_from(&path).config;
+            let _ = fs::remove_dir_all(&dir);
+            config.ui_language
+        };
+        assert_eq!(load(r#"{"model":"m"}"#), "zh");
+        assert_eq!(load(r#"{"model":"m","ui_language":"auto"}"#), "auto");
+        assert_eq!(load(r#"{"model":"m","ui_language":"en"}"#), "en");
+        // The same if another field has to be repaired.
+        assert_eq!(load(r#"{"http_port":"abc"}"#), "zh");
+        assert_eq!(load(r#"{"http_port":"abc","ui_language":"en"}"#), "en");
+        // Nothing to go by.
+        assert_eq!(load(r#"{"ui_language":123}"#), "auto");
+        assert_eq!(load("not json"), "auto");
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ssolver-test-{tag}-{}-{}",
@@ -476,7 +542,7 @@ mod tests {
         assert_eq!(cfg.model, "local");
         assert_eq!(cfg.api_key, "sk-x");
         assert_eq!(cfg.http_port, 18765);
-        assert_eq!(dropped, vec!["http_port".to_string()]);
+        assert_eq!(dropped, Dropped::Fields(vec!["http_port".to_string()]));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use crate::cli_process::{PrivateTempDir, ProcessTree};
+#[cfg(target_os = "linux")]
+use crate::i18n::tr;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -136,16 +138,22 @@ fn capture_platform_image(capture_mode: &str) -> Result<Vec<Grab>> {
                 return Ok(res);
             }
         }
-        return Err(anyhow!(
-            "Wayland 截屏失败：请确认已安装 grim（wlroots/Hyprland/Sway）、spectacle（KDE）或 gnome-screenshot（GNOME）。{cli_err:#}"
-        ));
+        return Err(anyhow!(tr!(
+            "Wayland 截屏失败：请确认已安装 grim（wlroots/Hyprland/Sway）、spectacle（KDE）或 gnome-screenshot（GNOME）。{cli_err:#}",
+            "Could not capture the screen on Wayland. Make sure grim (wlroots/Hyprland/Sway), spectacle (KDE) or gnome-screenshot (GNOME) is installed. {cli_err:#}"
+        )));
     }
 
     match capture_linux_x11(capture_mode) {
         Ok(res) => Ok(res),
         Err(x11_err) => capture_linux_cli_fallback()
             .map(|grab| vec![grab])
-            .with_context(|| format!("X11 截屏失败 ({x11_err:#}) 且命令行兜底截屏也失败")),
+            .with_context(|| {
+                tr!(
+                    "X11 截屏失败 ({x11_err:#}) 且命令行兜底截屏也失败",
+                    "Capturing through X11 failed ({x11_err:#}), and so did the command-line tools"
+                )
+            }),
     }
 }
 
@@ -414,7 +422,11 @@ fn run_tool<S: AsRef<std::ffi::OsStr>>(
         tokio::pin!(finished);
         let Ok(output) = tokio::time::timeout(limit, &mut finished).await else {
             tree.kill();
-            return Err(anyhow!("{} 秒内没有完成，已终止", limit.as_secs_f32()));
+            return Err(anyhow!(tr!(
+                "{} 秒内没有完成，已终止",
+                "stopped because it did not finish within {} s",
+                limit.as_secs_f32()
+            )));
         };
         tree.release();
         Ok(output?)
@@ -522,8 +534,10 @@ fn run_cli_capture_candidates(
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(anyhow!("exit {:?} ({})", out.status.code(), stderr.trim()));
             }
-            let data = std::fs::read(tmp_path).context("没有生成截图文件")?;
-            image::load_from_memory(&data).context("生成的截图无法解码")
+            let data = std::fs::read(tmp_path)
+                .with_context(|| tr!("没有生成截图文件", "no screenshot file was created"))?;
+            image::load_from_memory(&data)
+                .with_context(|| tr!("生成的截图无法解码", "the screenshot could not be decoded"))
         });
         // A leftover must not pass for the picture of the next tool.
         let _ = std::fs::remove_file(tmp_path);

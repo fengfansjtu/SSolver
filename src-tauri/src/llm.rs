@@ -1,6 +1,7 @@
 use crate::capture::CapturedImage;
 use crate::cli_process::normalize_proxy_url;
 use crate::config::AppConfig;
+use crate::i18n::{self, tr, Lang};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,7 @@ fn http_client(cfg: &AppConfig) -> Result<reqwest::Client> {
         builder = builder.no_proxy();
     } else if let Some(url) = normalize_proxy_url(&cfg.api_proxy) {
         let proxy = reqwest::Proxy::all(&url)
-            .with_context(|| format!("代理地址无效: {url}"))?
+            .with_context(|| tr!("代理地址无效: {url}", "Invalid proxy address: {url}"))?
             .no_proxy(reqwest::NoProxy::from_env());
         builder = builder.proxy(proxy);
     }
@@ -103,10 +104,12 @@ async fn post_chat(
         if let Some(limit) = timeout {
             req = req.timeout(limit);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("请求模型接口失败: {url}"))?;
+        let resp = req.send().await.with_context(|| {
+            tr!(
+                "请求模型接口失败: {url}",
+                "The request to the model API failed: {url}"
+            )
+        })?;
         let status = resp.status();
         if status.is_success() {
             if let Ok(mut rejected) = REJECTED_PARAMS.lock() {
@@ -127,11 +130,17 @@ async fn post_chat(
             _ => {
                 let preview: String = body.chars().take(400).collect();
                 let what = if status == reqwest::StatusCode::UNAUTHORIZED {
-                    "鉴权失败"
+                    tr!(
+                        "鉴权失败 HTTP {status}",
+                        "Authentication failed (HTTP {status})"
+                    )
                 } else {
-                    "模型接口返回错误"
+                    tr!(
+                        "模型接口返回错误 HTTP {status}",
+                        "The model API returned HTTP {status}"
+                    )
                 };
-                return Err(anyhow!("{what} HTTP {status}: {preview}"));
+                return Err(anyhow!("{what}: {preview}"));
             }
         }
     }
@@ -155,42 +164,70 @@ pub fn build_models_url(base_url: &str) -> String {
     }
 }
 
-pub fn build_system_prompt(language: &str, extra_instruction: &str) -> String {
-    let lang = if language.trim().is_empty() {
+/// `lang` is the language to answer in, `language` the programming language.
+pub fn build_system_prompt(lang: Lang, language: &str, extra_instruction: &str) -> String {
+    let language = if language.trim().is_empty() {
         "C++"
     } else {
         language.trim()
     };
 
-    let mut prompt = format!(
+    let mut prompt = tr!(
+        in lang,
         "你是一位精通算法竞赛与计算机笔试/面试题的助教。用户会给你发来题目屏幕截图（可能是同一道长题目的多张分段截屏）或直接输入题目文字，也可能在已有解答基础上继续追问。\n\
-请自动定位并忽略浏览器标签栏、桌面背景、侧边栏或无关窗口，只聚焦题目本身及用户的具体要求。\n\n\
-请先判断题目类型，并严格按对应格式以简洁、准确的 Markdown 输出：\n\n\
-【情况 A：如果是编程 / 算法实现题】\n\
-（若为 LeetCode 类核心代码模式，请保留对应函数/类签名；若为 ACM/OI 完整输入输出模式，请给出包含 main 函数与快速 I/O 的完整程序）\n\
-## 1. 题目理解与关键约束\n\
-简述题意、输入输出及数据规模边界（若截图中某部分模糊或缺失，请明确指出）。\n\n\
-## 2. 解题思路\n\
-分步说明核心算法/数据结构选择及正确性要点，如有常见坑或边界情况一并点明。\n\n\
-## 3. 复杂度分析\n\
-给出时间复杂度与空间复杂度。\n\n\
-## 4. 参考代码 ({lang})\n\
-使用一个带语言标识的 Markdown 代码块给出完整、带简明关键注释的 {lang} 参考代码。\n\n\
-解法与代码风格要求：\n\
-- 给出能通过本题数据范围的最简单、最直接的解法；有多种解法时优先选写法最短、最不易出错的那一种，不要为了炫技选择更复杂的算法。\n\
-- 不要过度防御编程：题目已保证的输入格式与取值范围无需再做校验、异常处理或额外的边界保护，不要添加与解题无关的封装、抽象或通用化设计。\n\
-- 代码保持精简，只保留解题必需的部分。\n\n\
-【情况 B：如果是单选 / 多选 / 判断 / 填空 / 概念问答题】\n\
-无需强行输出不适用的复杂度分析或空代码模板，直接按以下两段输出：\n\
-## 1. 答案\n\
-直接给出明确结论（如选项字母与对应内容）。\n\n\
-## 2. 解析\n\
-简明解释原因及干扰项排除依据。"
+    请自动定位并忽略浏览器标签栏、桌面背景、侧边栏或无关窗口，只聚焦题目本身及用户的具体要求。\n\n\
+    请先判断题目类型，并严格按对应格式以简洁、准确的 Markdown 输出：\n\n\
+    【情况 A：如果是编程 / 算法实现题】\n\
+    （若为 LeetCode 类核心代码模式，请保留对应函数/类签名；若为 ACM/OI 完整输入输出模式，请给出包含 main 函数与快速 I/O 的完整程序）\n\
+    ## 1. 题目理解与关键约束\n\
+    简述题意、输入输出及数据规模边界（若截图中某部分模糊或缺失，请明确指出）。\n\n\
+    ## 2. 解题思路\n\
+    分步说明核心算法/数据结构选择及正确性要点，如有常见坑或边界情况一并点明。\n\n\
+    ## 3. 复杂度分析\n\
+    给出时间复杂度与空间复杂度。\n\n\
+    ## 4. 参考代码 ({language})\n\
+    使用一个带语言标识的 Markdown 代码块给出完整、带简明关键注释的 {language} 参考代码。\n\n\
+    解法与代码风格要求：\n\
+    - 给出能通过本题数据范围的最简单、最直接的解法；有多种解法时优先选写法最短、最不易出错的那一种，不要为了炫技选择更复杂的算法。\n\
+    - 不要过度防御编程：题目已保证的输入格式与取值范围无需再做校验、异常处理或额外的边界保护，不要添加与解题无关的封装、抽象或通用化设计。\n\
+    - 代码保持精简，只保留解题必需的部分。\n\n\
+    【情况 B：如果是单选 / 多选 / 判断 / 填空 / 概念问答题】\n\
+    无需强行输出不适用的复杂度分析或空代码模板，直接按以下两段输出：\n\
+    ## 1. 答案\n\
+    直接给出明确结论（如选项字母与对应内容）。\n\n\
+    ## 2. 解析\n\
+    简明解释原因及干扰项排除依据。",
+        "You are a teaching assistant who is an expert in competitive programming and in the written tests and interviews of software companies. The user sends you screenshots of a problem (possibly several, showing the parts of one long problem) or types the problem in, and may ask follow-up questions about an earlier answer.\n\
+    Find the problem yourself and ignore browser tabs, the desktop background, sidebars and unrelated windows. Focus only on the problem and on what the user asks for.\n\n\
+    First decide which kind of problem it is, then answer in concise, accurate Markdown that strictly follows the matching format. Write everything in English, including the comments in code, even if the problem is in another language; quote terms, options and strings that have to match the problem exactly as they are:\n\n\
+    [Case A: a programming / algorithm problem]\n\
+    (For LeetCode-style problems, keep the given function or class signature. For ACM/OI-style problems with full input and output, give a complete program with a main function and fast I/O.)\n\
+    ## 1. Problem and Key Constraints\n\
+    Summarize the task, the input and output, and the limits on the data (if part of a screenshot is blurred or missing, say so clearly).\n\n\
+    ## 2. Approach\n\
+    Explain the choice of algorithm and data structures step by step and why it is correct, and point out common pitfalls and edge cases.\n\n\
+    ## 3. Complexity\n\
+    Give the time and space complexity.\n\n\
+    ## 4. Reference Code ({language})\n\
+    Give complete {language} reference code with brief comments on the key steps, in one Markdown code block marked with its language.\n\n\
+    Requirements for the solution and the code:\n\
+    - Give the simplest, most direct solution that passes within the limits of this problem. If there are several, prefer the one that is shortest and hardest to get wrong; do not pick a more complex algorithm to show off.\n\
+    - Do not program too defensively: input formats and value ranges that the problem guarantees need no validation, error handling or extra bounds checks. Do not add wrappers, abstractions or generalizations that the solution does not need.\n\
+    - Keep the code short, with only what is needed to solve the problem.\n\n\
+    [Case B: a single-choice / multiple-choice / true-or-false / fill-in-the-blank / conceptual question]\n\
+    Do not force in a complexity analysis or an empty code template where they do not apply. Use just these two sections:\n\
+    ## 1. Answer\n\
+    State the conclusion clearly (for example the letter of the option and what it says).\n\n\
+    ## 2. Explanation\n\
+    Briefly explain why, and why the other options are wrong."
     );
 
     let extra = extra_instruction.trim();
     if !extra.is_empty() {
-        prompt.push_str("\n\n用户补充要求：\n");
+        prompt.push_str(lang.pick(
+            "\n\n用户补充要求：\n",
+            "\n\nAdditional instructions from the user (they take precedence):\n",
+        ));
         prompt.push_str(extra);
     }
     prompt
@@ -309,7 +346,12 @@ where
                 on_delta(DeltaKind::Reasoning, text);
             }
             SseEvent::Finish(reason) => progress.finish_reason = Some(reason),
-            SseEvent::Error(msg) => return Err(anyhow!("模型接口返回错误: {msg}")),
+            SseEvent::Error(msg) => {
+                return Err(anyhow!(tr!(
+                    "模型接口返回错误: {msg}",
+                    "The model API returned an error: {msg}"
+                )))
+            }
             SseEvent::Done => progress.done = true,
         }
     }
@@ -318,47 +360,60 @@ where
 
 fn finish_reason_note(reason: &str) -> Option<&'static str> {
     match reason {
-        "length" | "max_tokens" => Some(
+        "length" | "max_tokens" => Some(i18n::current().pick(
             "\n\n> ⚠️ 输出已达到模型的最大长度限制，内容被截断。可在附加 Prompt 中要求精简输出，或换用输出上限更大的模型。\n",
-        ),
-        "content_filter" => Some("\n\n> ⚠️ 输出被模型服务的内容过滤策略中断。\n"),
+            "\n\n> ⚠️ The answer was cut off at the model's output limit. Ask for shorter answers in the additional prompt, or use a model with a higher limit.\n",
+        )),
+        "content_filter" => Some(i18n::current().pick(
+            "\n\n> ⚠️ 输出被模型服务的内容过滤策略中断。\n",
+            "\n\n> ⚠️ The answer was cut off by the content filter of the model service.\n",
+        )),
         _ => None,
     }
 }
 
 /// What several screenshots have to do with each other; empty for a single one.
-pub(crate) fn multi_shot_note(count: usize) -> String {
+pub(crate) fn multi_shot_note(lang: Lang, count: usize) -> String {
     if count <= 1 {
         return String::new();
     }
-    format!(
-        "以下共 {count} 张按顺序排列的屏幕图片属于同一道题目：可能是滚动后截取的连续分段，也可能是同一时刻的多个显示器（与题目无关的画面请忽略）。请务必全部查看后综合识别。\n"
+    tr!(
+        in lang,
+        "以下共 {count} 张按顺序排列的屏幕图片属于同一道题目：可能是滚动后截取的连续分段，也可能是同一时刻的多个显示器（与题目无关的画面请忽略）。请务必全部查看后综合识别。\n",
+        "The following {count} screen images, in order, belong to one problem: they may be consecutive parts captured while scrolling, or several monitors at the same moment (ignore those that have nothing to do with the problem). Be sure to look at all of them before you answer.\n"
     )
 }
 
-fn screenshot_intro(language: &str, count: usize, extra_text: Option<&str>) -> String {
+fn screenshot_intro(cfg: &AppConfig, count: usize, extra_text: Option<&str>) -> String {
+    let lang = cfg.ui_lang();
     // Must not presuppose a programming problem: the system prompt has a separate format for
     // multiple-choice / fill-in questions, and "write code" here would contradict it.
-    let task = format!(
-        "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {language} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。"
+    let task = tr!(
+        in lang,
+        "请识别截图中的题目，判断题型并按对应格式作答：如果是编程题，请使用 {} 给出完整参考代码；如果是选择、判断或填空等题目，请直接给出答案和简明解析。",
+        "Read the problem in the screenshots, decide which kind it is and answer in the matching format: for a programming problem, give complete reference code in {}; for a multiple-choice, true-or-false or fill-in question, give the answer and a brief explanation.",
+        cfg.language
     );
-    let mut intro = multi_shot_note(count) + &task;
+    let mut intro = multi_shot_note(lang, count) + &task;
     if let Some(extra) = extra_text.map(str::trim).filter(|s| !s.is_empty()) {
-        intro.push_str("\n\n用户输入的文字（本题的题目内容或补充要求）：\n");
+        intro.push_str(lang.pick(
+            "\n\n用户输入的文字（本题的题目内容或补充要求）：\n",
+            "\n\nText typed by the user (part of the problem, or additional requirements):\n",
+        ));
         intro.push_str(extra);
     }
     intro
 }
 
 fn build_multimodal_content(
+    cfg: &AppConfig,
     screenshots: &[CapturedImage],
-    language: &str,
     extra_text: Option<&str>,
 ) -> Value {
     let mut parts = Vec::with_capacity(screenshots.len() + 1);
     parts.push(json!({
         "type": "text",
-        "text": screenshot_intro(language, screenshots.len(), extra_text)
+        "text": screenshot_intro(cfg, screenshots.len(), extra_text)
     }));
     for shot in screenshots {
         parts.push(json!({
@@ -370,6 +425,15 @@ fn build_multimodal_content(
         }));
     }
     Value::Array(parts)
+}
+
+fn typed_problem(cfg: &AppConfig, text: &str) -> String {
+    tr!(
+        in cfg.ui_lang(),
+        "请解答以下题目，判断题型并按对应格式作答（若为编程题，请使用 {} 给出完整参考代码）：\n\n{text}",
+        "Solve the following problem: decide which kind it is and answer in the matching format (for a programming problem, give complete reference code in {}):\n\n{text}",
+        cfg.language
+    )
 }
 
 fn push_user_message(messages: &mut Vec<Value>, content: Value) {
@@ -414,32 +478,30 @@ pub fn build_messages(
 ) -> Result<Vec<Value>> {
     let clean_text = user_text.map(str::trim).filter(|s| !s.is_empty());
     if screenshots.is_empty() && prior_turns.is_empty() && clean_text.is_none() {
-        return Err(anyhow!("没有可用的题目截图或文字内容"));
+        return Err(anyhow!(tr!(
+            "没有可用的题目截图或文字内容",
+            "There is no screenshot or text to answer"
+        )));
     }
 
     let mut messages = vec![json!({
         "role": "system",
-        "content": build_system_prompt(&cfg.language, &cfg.extra_instruction)
+        "content": build_system_prompt(cfg.ui_lang(), &cfg.language, &cfg.extra_instruction)
     })];
 
     if prior_turns.is_empty() {
         if !screenshots.is_empty() {
-            let content = build_multimodal_content(screenshots, &cfg.language, clean_text);
+            let content = build_multimodal_content(cfg, screenshots, clean_text);
             push_user_message(&mut messages, content);
         } else if let Some(text) = clean_text {
-            let prompt = format!(
-                "请解答以下题目，判断题型并按对应格式作答（若为编程题，请使用 {} 给出完整参考代码）：\n\n{}",
-                cfg.language, text
-            );
-            push_user_message(&mut messages, Value::String(prompt));
+            push_user_message(&mut messages, Value::String(typed_problem(cfg, text)));
         }
         return Ok(messages);
     }
 
     let first = &prior_turns[0];
     if !screenshots.is_empty() {
-        let content =
-            build_multimodal_content(screenshots, &cfg.language, first.user_text.as_deref());
+        let content = build_multimodal_content(cfg, screenshots, first.user_text.as_deref());
         push_user_message(&mut messages, content);
     } else if let Some(t) = first
         .user_text
@@ -447,11 +509,7 @@ pub fn build_messages(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let prompt = format!(
-            "请解答以下题目，判断题型并按对应格式作答（若为编程题，请使用 {} 给出完整参考代码）：\n\n{}",
-            cfg.language, t
-        );
-        push_user_message(&mut messages, Value::String(prompt));
+        push_user_message(&mut messages, Value::String(typed_problem(cfg, t)));
     }
 
     if !first.answer.trim().is_empty() {
@@ -479,8 +537,10 @@ pub fn build_messages(
     }
 
     if let Some(text) = clean_text {
-        let followup = format!(
+        let followup = tr!(
+            in cfg.ui_lang(),
             "请基于以上题目与对话上下文继续回答用户的追问（若涉及参考代码且用户未指定其他语言，请默认使用 {}）：\n\n{}",
+            "Answer the user's follow-up on the basis of the problem and the conversation above (for reference code, use {} unless the user asked for another language):\n\n{}",
             cfg.language, text
         );
         push_user_message(&mut messages, Value::String(followup));
@@ -505,19 +565,26 @@ where
 
     let base_url = cfg.api_base_url.trim();
     if base_url.is_empty() {
-        return Err(anyhow!("请先在设置中填写 API Base URL"));
+        return Err(anyhow!(tr!(
+            "请先在设置中填写 API Base URL",
+            "Enter the API base URL in the settings first"
+        )));
     }
 
     let model = cfg.model.trim();
     if model.is_empty() {
-        return Err(anyhow!("请先在设置中填写模型名称（例如 gpt-4o）"));
+        return Err(anyhow!(tr!(
+            "请先在设置中填写模型名称（例如 gpt-4o）",
+            "Enter the name of the model in the settings first (for example gpt-4o)"
+        )));
     }
 
     let api_key = cfg.resolved_api_key();
     if api_key.is_empty() && !is_local_endpoint(base_url) {
-        return Err(anyhow!(
-            "未配置 API Key：请在「设置」中填写，或设置环境变量 OPENAI_API_KEY"
-        ));
+        return Err(anyhow!(tr!(
+            "未配置 API Key：请在「设置」中填写，或设置环境变量 OPENAI_API_KEY",
+            "There is no API key. Enter one in the settings, or set the environment variable OPENAI_API_KEY"
+        )));
     }
 
     let payload = json!({
@@ -557,7 +624,12 @@ where
         if active_counter.load(Ordering::SeqCst) != request_id {
             return Ok(());
         }
-        let chunk = chunk_res.context("读取模型流式响应失败（网络中断或超过 120 秒无响应）")?;
+        let chunk = chunk_res.with_context(|| {
+            tr!(
+                "读取模型流式响应失败（网络中断或超过 120 秒无响应）",
+                "Could not read the model's response (the network failed, or nothing arrived for 120 seconds)"
+            )
+        })?;
         byte_buf.extend_from_slice(&chunk);
 
         let mut consumed = 0;
@@ -587,7 +659,10 @@ where
             Some(events) => apply_events(events, &mut progress, &mut on_delta)?,
             None => {
                 let preview: String = non_sse_body.trim().chars().take(300).collect();
-                return Err(anyhow!("模型接口返回了无法识别的响应: {preview}"));
+                return Err(anyhow!(tr!(
+                    "模型接口返回了无法识别的响应: {preview}",
+                    "The model API returned a response SSolver does not understand: {preview}"
+                )));
             }
         }
     }
@@ -605,25 +680,31 @@ fn check_completion(progress: &StreamProgress, streamed: bool) -> Result<Option<
     let finish_suffix = if finish.is_empty() {
         String::new()
     } else {
-        format!("（finish_reason = {finish}）")
+        tr!(
+            "（finish_reason = {finish}）",
+            " (finish_reason = {finish})"
+        )
     };
     if !progress.received_content {
         if progress.received_reasoning {
-            return Err(anyhow!(
-                "模型只输出了思考过程，没有给出最终答案{finish_suffix}"
-            ));
+            return Err(anyhow!(tr!(
+                "模型只输出了思考过程，没有给出最终答案{finish_suffix}",
+                "The model only returned its thinking, but no final answer{finish_suffix}"
+            )));
         }
-        return Err(anyhow!(
-            "模型没有返回任何内容，请确认所选模型支持图片输入{finish_suffix}"
-        ));
+        return Err(anyhow!(tr!(
+            "模型没有返回任何内容，请确认所选模型支持图片输入{finish_suffix}",
+            "The model did not return anything. Make sure it supports image input{finish_suffix}"
+        )));
     }
     // A well-formed stream ends with `data: [DONE]` and/or a finish_reason. If the connection just
     // closed without either, the answer (often the code block) may be incomplete: keep what was
     // received but do not report it as done.
     if streamed && !progress.done && progress.finish_reason.is_none() {
-        return Err(anyhow!(
-            "响应中断：连接在模型输出结束前被关闭（未收到结束标记），上面的答案可能不完整，可点「重生成」重试"
-        ));
+        return Err(anyhow!(tr!(
+            "响应中断：连接在模型输出结束前被关闭（未收到结束标记），上面的答案可能不完整，可点「重生成」重试",
+            "The response was cut off: the connection was closed before the model had finished, so the answer above may be incomplete. Click \"Regenerate\" to try again"
+        )));
     }
     Ok(finish_reason_note(finish))
 }
@@ -645,9 +726,17 @@ pub(crate) fn validate_chat_probe_json(body: &str) -> Result<()> {
     // Some relays always answer with a stream; its first chunk is enough here.
     let json = body.lines().find_map(sse_data).unwrap_or(body);
     let parsed: Value = serde_json::from_str(json.trim())
-        .map_err(|_| anyhow!("接口返回 HTTP 200，但响应不是有效的 JSON（可能地址指向了网页）"))?;
+        .map_err(|_| {
+            anyhow!(tr!(
+                "接口返回 HTTP 200，但响应不是有效的 JSON（可能地址指向了网页）",
+                "The API returned HTTP 200, but the response is not valid JSON (the address may be that of a web page)"
+            ))
+        })?;
     if let Some(err) = extract_error(&parsed) {
-        return Err(anyhow!("接口返回错误: {err}"));
+        return Err(anyhow!(tr!(
+            "接口返回错误: {err}",
+            "The API returned an error: {err}"
+        )));
     }
     let has_choices = parsed
         .get("choices")
@@ -657,20 +746,27 @@ pub(crate) fn validate_chat_probe_json(body: &str) -> Result<()> {
     if has_choices || has_id {
         Ok(())
     } else {
-        Err(anyhow!(
-            "接口返回了 HTTP 200，但响应体缺少 choices/id，不是有效的 OpenAI Chat Completions 接口"
-        ))
+        Err(anyhow!(tr!(
+            "接口返回了 HTTP 200，但响应体缺少 choices/id，不是有效的 OpenAI Chat Completions 接口",
+            "The API returned HTTP 200, but without choices/id, so it is not a valid OpenAI Chat Completions API"
+        )))
     }
 }
 
 pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
     let base_url = cfg.api_base_url.trim();
     if base_url.is_empty() {
-        return Err(anyhow!("请填写 API Base URL"));
+        return Err(anyhow!(tr!(
+            "请填写 API Base URL",
+            "Enter the API base URL"
+        )));
     }
     let model = cfg.model.trim();
     if model.is_empty() {
-        return Err(anyhow!("请填写模型名称（例如 gpt-4o）"));
+        return Err(anyhow!(tr!(
+            "请填写模型名称（例如 gpt-4o）",
+            "Enter the name of the model (for example gpt-4o)"
+        )));
     }
     let api_key = cfg.resolved_api_key();
     let client = http_client(cfg)?;
@@ -704,19 +800,23 @@ pub async fn test_connection(cfg: &AppConfig) -> Result<String> {
                 .downcast_ref::<reqwest::Error>()
                 .is_some_and(reqwest::Error::is_timeout);
             if timed_out && model_count.is_some() {
-                anyhow!(
+                anyhow!(tr!(
                     "服务可以访问，但模型 {model} 在 {} 秒内没有响应（本地模型首次加载较慢，可稍后重试）",
+                    "The service can be reached, but the model {model} did not respond within {} seconds (a local model takes a while to load the first time; try again later)",
                     PROBE_TIMEOUT.as_secs()
-                )
+                ))
             } else {
                 e
             }
         })?;
     validate_chat_probe_json(&resp.text().await.unwrap_or_default())?;
     let count_note = model_count
-        .map(|n| format!("（共 {n} 个可用模型）"))
+        .map(|n| tr!("（共 {n} 个可用模型）", " (models available: {n})"))
         .unwrap_or_default();
-    Ok(format!("连接成功，模型 {model} 可响应{count_note}"))
+    Ok(tr!(
+        "连接成功，模型 {model} 可响应{count_note}",
+        "Connected: the model {model} responds{count_note}"
+    ))
 }
 
 /// Whether the service runs on this machine: it then needs no API key, and no proxy could reach it.
@@ -1130,16 +1230,67 @@ mod tests {
 
     #[test]
     fn system_prompt_contains_selected_language() {
-        let cpp = build_system_prompt("C++", "");
+        let cpp = build_system_prompt(Lang::Zh, "C++", "");
         assert!(cpp.contains("参考代码 (C++)"));
         assert!(cpp.contains("C++ 参考代码"));
 
         assert!(cpp.contains("不要过度防御编程"));
         assert!(cpp.contains("最简单"));
 
-        let py = build_system_prompt("Python", "只用标准库");
+        let py = build_system_prompt(Lang::Zh, "Python", "只用标准库");
         assert!(py.contains("参考代码 (Python)"));
         assert!(py.contains("只用标准库"));
+    }
+
+    #[test]
+    fn english_prompts_contain_no_chinese() {
+        let cfg = AppConfig {
+            ui_language: "en".to_string(),
+            language: "Rust".to_string(),
+            extra_instruction: "Keep it short.".to_string(),
+            ..AppConfig::default()
+        };
+        let shot = CapturedImage {
+            data_url: "data:image/jpeg;base64,".to_string(),
+            thumbnail_url: String::new(),
+            width: 1,
+            height: 1,
+            monitor_label: String::new(),
+        };
+        let shots = [shot.clone(), shot];
+        let turn = |user_text: Option<&str>| ConversationTurn {
+            user_text: user_text.map(str::to_string),
+            answer: "An answer".to_string(),
+            reasoning: String::new(),
+        };
+        let paths = ["screen_1.jpg".into(), "screen_2.jpg".into()];
+        let turns = [turn(None), turn(Some("Why?"))];
+        let mut prompts = Vec::new();
+        for (shots, paths, turns, text) in [
+            (&shots[..], &paths[..], &turns[..0], None),
+            (&shots[..], &paths[..], &turns[..0], Some("Two Sum")),
+            (&shots[..], &paths[..], &turns[..], Some("Faster?")),
+            (&shots[..0], &paths[..0], &turns[..0], Some("Two Sum")),
+            (&shots[..0], &paths[..0], &turns[1..], Some("Faster?")),
+        ] {
+            let messages = build_messages(&cfg, shots, turns, text).unwrap();
+            prompts.push(Value::from(messages).to_string());
+            for build in [
+                crate::agy::build_agy_prompt,
+                crate::cli_providers::build_claude_prompt,
+                crate::cli_providers::build_codex_prompt,
+            ] {
+                prompts.push(build(&cfg, paths, turns, text).unwrap());
+            }
+        }
+        for prompt in prompts {
+            assert!(prompt.contains("Reference Code (Rust)"), "{prompt}");
+            assert!(prompt.contains("Keep it short."), "{prompt}");
+            let chinese = prompt
+                .chars()
+                .find(|c| ('\u{3000}'..='\u{ffef}').contains(c));
+            assert_eq!(chinese, None, "{prompt}");
+        }
     }
 
     #[test]

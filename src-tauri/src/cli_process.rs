@@ -3,6 +3,7 @@
 
 use crate::capture::CapturedImage;
 use crate::config::AppConfig;
+use crate::i18n::tr;
 use crate::llm::DeltaKind;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -431,9 +432,13 @@ impl PrivateTempDir {
             builder.mode(0o700);
         }
         // Not recursive: a path somebody else already created is an error, never reused.
-        builder
-            .create(&path)
-            .with_context(|| format!("创建临时截图目录失败: {}", path.display()))?;
+        builder.create(&path).with_context(|| {
+            tr!(
+                "创建临时截图目录失败: {}",
+                "Could not create the temporary screenshot directory {}",
+                path.display()
+            )
+        })?;
         Ok(Self(path))
     }
 
@@ -468,7 +473,13 @@ pub(crate) fn write_temp_screenshots(
         }
         opts.open(&path)
             .and_then(|mut file| file.write_all(&bytes))
-            .with_context(|| format!("写入临时截图失败: {}", path.display()))?;
+            .with_context(|| {
+                tr!(
+                    "写入临时截图失败: {}",
+                    "Could not write the temporary screenshot {}",
+                    path.display()
+                )
+            })?;
         paths.push(path);
     }
     Ok((dir, paths))
@@ -547,10 +558,11 @@ pub(crate) async fn run_streaming_cli(
         timeouts,
     } = run;
     let total_timeout_error = || {
-        anyhow!(
+        anyhow!(tr!(
             "{cli_label} 执行超时（总耗时超过 {}s），可点「重生成」重试，或在设置中调大 CLI 超时",
+            "{cli_label} timed out (it took more than {} s in total). Click \"Regenerate\" to try again, or raise the CLI timeout in the settings",
             timeouts.total.as_secs()
-        )
+        ))
     };
 
     cmd.stdin(if stdin.is_some() {
@@ -563,9 +575,13 @@ pub(crate) async fn run_streaming_cli(
     .kill_on_drop(true);
     ProcessTree::prepare(&mut cmd);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
+    let mut child = cmd.spawn().with_context(|| {
+        tr!(
+            "启动本机 {cli_label} 失败: {}",
+            "Could not start the local {cli_label}: {}",
+            bin.display()
+        )
+    })?;
     // Declared after `child` so that it is dropped first when the task is aborted: the tree has to
     // be killed before its leader is reaped.
     let mut tree = ProcessTree::attach(&child);
@@ -578,10 +594,12 @@ pub(crate) async fn run_streaming_cli(
         });
     }
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("无法读取 {cli_label} 标准输出"))?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        anyhow!(tr!(
+            "无法读取 {cli_label} 标准输出",
+            "Could not read the output of {cli_label}"
+        ))
+    })?;
     // In a `JoinSet` so that the readers are aborted with this run, however it ends.
     let mut pipe_readers = JoinSet::new();
     let stderr_text = Arc::new(Mutex::new(Vec::new()));
@@ -607,16 +625,22 @@ pub(crate) async fn run_streaming_cli(
         line.clear();
         let read = stdout.read_until(b'\n', &mut line);
         let len = match tokio::time::timeout(wait_limit, read).await {
-            Ok(res) => res.with_context(|| format!("读取 {cli_label} 输出流失败"))?,
+            Ok(res) => res.with_context(|| {
+                tr!(
+                    "读取 {cli_label} 输出流失败",
+                    "Could not read the output of {cli_label}"
+                )
+            })?,
             Err(_) => {
                 terminate(&mut child, &mut tree).await;
                 if hit_total {
                     return Err(total_timeout_error());
                 }
-                return Err(anyhow!(
+                return Err(anyhow!(tr!(
                     "{cli_label} 长时间无响应（超过 {}s 无输出），已终止进程；模型思考较久时可在设置中调大 CLI 超时",
+                    "{cli_label} was stopped because it gave no output for more than {} s. If the model needs longer to think, raise the CLI timeout in the settings",
                     timeouts.idle.as_secs()
-                ));
+                )));
             }
         };
 
@@ -640,7 +664,10 @@ pub(crate) async fn run_streaming_cli(
             }
             LineAction::Error(err) => {
                 terminate(&mut child, &mut tree).await;
-                return Err(anyhow!("{cli_label} 执行失败：{err}"));
+                return Err(anyhow!(tr!(
+                    "{cli_label} 执行失败：{err}",
+                    "{cli_label} failed: {err}"
+                )));
             }
         }
     }
@@ -657,17 +684,23 @@ pub(crate) async fn run_streaming_cli(
     let status = match tokio::time::timeout(exit_limit, child.wait()).await {
         Ok(res) => {
             tree.release();
-            res.with_context(|| format!("等待 {cli_label} 退出失败"))?
+            res.with_context(|| {
+                tr!(
+                    "等待 {cli_label} 退出失败",
+                    "Could not wait for {cli_label} to exit"
+                )
+            })?
         }
         Err(_) => {
             terminate(&mut child, &mut tree).await;
             if got_done {
                 return check_cli_answer(cli_label, login_hint, stream.answered(), true);
             }
-            return Err(anyhow!(
+            return Err(anyhow!(tr!(
                 "{cli_label} 进程未在 {}s 内退出，已终止",
+                "{cli_label} was stopped because it did not exit within {} s",
                 timeouts.exit.as_secs()
-            ));
+            )));
         }
     };
 
@@ -693,7 +726,10 @@ pub(crate) async fn run_streaming_cli(
         ));
     }
     if let Some(notice) = last_notice.filter(|_| !got_done) {
-        return Err(anyhow!("{cli_label} 执行失败：{notice}"));
+        return Err(anyhow!(tr!(
+            "{cli_label} 执行失败：{notice}",
+            "{cli_label} failed: {notice}"
+        )));
     }
 
     check_cli_answer(cli_label, login_hint, stream.answered(), got_done)
@@ -730,9 +766,13 @@ pub(crate) async fn run_cli_query(
         .kill_on_drop(true);
     ProcessTree::prepare(&mut cmd);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("启动本机 {cli_label} 失败: {}", bin.display()))?;
+    let mut child = cmd.spawn().with_context(|| {
+        tr!(
+            "启动本机 {cli_label} 失败: {}",
+            "Could not start the local {cli_label}: {}",
+            bin.display()
+        )
+    })?;
     let mut tree = ProcessTree::attach(&child);
 
     // Queries are far smaller than a pipe buffer, so this cannot block on a CLI that never reads.
@@ -744,13 +784,19 @@ pub(crate) async fn run_cli_query(
     tokio::pin!(finished);
     let Ok(output) = tokio::time::timeout(QUERY_TIMEOUT, &mut finished).await else {
         tree.kill();
-        return Err(anyhow!(
+        return Err(anyhow!(tr!(
             "{cli_label} 在 {}s 内没有响应，请检查网络或代理设置",
+            "{cli_label} did not respond within {} s. Check your network and proxy settings",
             QUERY_TIMEOUT.as_secs()
-        ));
+        )));
     };
     tree.release();
-    let output = output.with_context(|| format!("读取 {cli_label} 输出失败"))?;
+    let output = output.with_context(|| {
+        tr!(
+            "读取 {cli_label} 输出失败",
+            "Could not read the output of {cli_label}"
+        )
+    })?;
 
     let stdout = decode_output(&output.stdout);
     if !output.status.success() {
@@ -785,26 +831,33 @@ fn check_cli_answer(
 ) -> Result<()> {
     match (received_answer, got_done) {
         (true, true) => Ok(()),
-        (true, false) => Err(anyhow!(
-            "{cli_label} 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试"
-        )),
-        (false, true) => Err(anyhow!(
-            "{cli_label} 没有给出最终答案，可点「重生成」重试或更换模型"
-        )),
-        (false, false) => Err(anyhow!(
-            "{cli_label} 未返回任何内容（{login_hint}，或检查网络代理设置）"
-        )),
+        (true, false) => Err(anyhow!(tr!(
+            "{cli_label} 响应中断：未收到完成事件，上面的答案可能不完整，可点「重生成」重试",
+            "The response of {cli_label} was cut off before it was complete, so the answer above may be incomplete. Click \"Regenerate\" to try again"
+        ))),
+        (false, true) => Err(anyhow!(tr!(
+            "{cli_label} 没有给出最终答案，可点「重生成」重试或更换模型",
+            "{cli_label} did not give a final answer. Click \"Regenerate\" to try again, or choose another model"
+        ))),
+        (false, false) => Err(anyhow!(tr!(
+            "{cli_label} 未返回任何内容（{login_hint}，或检查网络代理设置）",
+            "{cli_label} did not return anything ({login_hint}, or check your network and proxy settings)"
+        ))),
     }
 }
 
 pub(crate) fn format_cli_missing_error(display_name: &str, configured_path: &str) -> anyhow::Error {
     if configured_path.trim().is_empty() {
-        anyhow!("未找到本机 {display_name}（请确认已安装并在 PATH 中，或在设置中指定路径）")
+        anyhow!(tr!(
+            "未找到本机 {display_name}（请确认已安装并在 PATH 中，或在设置中指定路径）",
+            "Local {display_name} not found (make sure it is installed and in PATH, or enter its path in the settings)"
+        ))
     } else {
-        anyhow!(
+        anyhow!(tr!(
             "未找到本机 {display_name}（当前路径配置：{}），请先安装或在设置中指定正确路径",
+            "Local {display_name} not found (configured path: {}). Install it, or enter the correct path in the settings",
             configured_path.trim()
-        )
+        ))
     }
 }
 
@@ -820,10 +873,11 @@ pub(crate) fn friendly_cli_error(
         || lower.contains("unrecognized subcommand")
         || lower.contains("provided but not defined")
     {
-        return anyhow!(
+        return anyhow!(tr!(
             "{cli_label} 版本过旧，不支持所需参数，请升级后重试（{}）",
+            "This version of {cli_label} is too old for the options SSolver needs. Upgrade it and try again ({})",
             raw.trim().chars().take(180).collect::<String>()
-        );
+        ));
     }
     if lower.contains("not logged in")
         || lower.contains("authentication")
@@ -831,18 +885,23 @@ pub(crate) fn friendly_cli_error(
         || lower.contains("api key")
         || lower.contains("login")
     {
-        return anyhow!(
+        return anyhow!(tr!(
             "{cli_label} 认证失败，{login_hint}（{}）",
+            "{cli_label} could not authenticate: {login_hint} ({})",
             raw.chars().take(180).collect::<String>()
-        );
+        ));
     }
     if raw.trim().is_empty() {
-        anyhow!("{cli_label} 执行失败（exit {exit_code:?}）")
+        anyhow!(tr!(
+            "{cli_label} 执行失败（exit {exit_code:?}）",
+            "{cli_label} failed (exit {exit_code:?})"
+        ))
     } else {
-        anyhow!(
+        anyhow!(tr!(
             "{cli_label} 执行失败（exit {exit_code:?}）: {}",
+            "{cli_label} failed (exit {exit_code:?}): {}",
             raw.trim().chars().take(260).collect::<String>()
-        )
+        ))
     }
 }
 

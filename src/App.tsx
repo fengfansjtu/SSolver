@@ -4,7 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isLocalEndpoint } from "./endpoint";
-import { COPY_CODE_LABEL, renderMarkdown } from "./markdown";
+import { initialUiLanguage, MESSAGES, rememberUiLanguage, type Messages } from "./i18n";
+import { renderMarkdown } from "./markdown";
 import { RequestGate } from "./requestGate";
 import {
   CLI_TIMEOUT_BOUNDS,
@@ -62,6 +63,7 @@ const DEFAULT_CONFIG: AppConfig = {
   cli_timeout_secs: 600,
   exclude_from_capture: true,
   check_updates: true,
+  ui_language: "auto",
 };
 
 const RELEASES_URL = "https://github.com/fengfansjtu/SSolver/releases/latest";
@@ -111,41 +113,29 @@ function isCliProvider(provider: string): provider is CliProvider {
   return provider in CLI_BACKEND_META;
 }
 
-function formatProviderBadge(cfg: AppConfig): string {
+function formatProviderBadge(cfg: AppConfig, t: Messages): string {
   switch (cfg.provider) {
     case "agy_cli":
-      return `agy CLI · ${cfg.agy_model || "默认"}`;
+      return `agy CLI · ${cfg.agy_model || t.defaultModel}`;
     case "claude_cli":
-      return `Claude CLI · ${cfg.claude_model.trim() || "默认"}`;
+      return `Claude CLI · ${cfg.claude_model.trim() || t.defaultModel}`;
     case "codex_cli":
-      return `Codex CLI · ${cfg.codex_model.trim() || "默认"}`;
+      return `Codex CLI · ${cfg.codex_model.trim() || t.defaultModel}`;
     default:
       return `API · ${cfg.model}`;
   }
 }
 
-function formatStreamingStatus(cfg: AppConfig, hasShots: boolean): string {
+function formatStreamingStatus(cfg: AppConfig, hasShots: boolean, t: Messages): string {
   switch (cfg.provider) {
-    case "agy_cli": {
-      const m = cfg.agy_model || "默认";
-      return hasShots
-        ? `正在通过本机 agy CLI (${m}) 读取截图并推理…`
-        : `正在通过本机 agy CLI (${m}) 推理…`;
-    }
-    case "claude_cli": {
-      const m = cfg.claude_model.trim() || "默认";
-      return hasShots
-        ? `正在通过本机 Claude CLI (${m}) 读取截图并推理…`
-        : `正在通过本机 Claude CLI (${m}) 推理…`;
-    }
-    case "codex_cli": {
-      const m = cfg.codex_model.trim() || "默认";
-      return hasShots
-        ? `正在通过本机 Codex CLI (${m}) 识别截图并推理…`
-        : `正在通过本机 Codex CLI (${m}) 推理…`;
-    }
+    case "agy_cli":
+      return t.waitingForCli("agy CLI", cfg.agy_model || t.defaultModel, hasShots);
+    case "claude_cli":
+      return t.waitingForCli("Claude CLI", cfg.claude_model.trim() || t.defaultModel, hasShots);
+    case "codex_cli":
+      return t.waitingForCli("Codex CLI", cfg.codex_model.trim() || t.defaultModel, hasShots);
     default:
-      return `正在等待模型 (${cfg.model}) 响应…`;
+      return t.waitingForModel(cfg.model);
   }
 }
 
@@ -153,13 +143,12 @@ function formatStreamingStatus(cfg: AppConfig, hasShots: boolean): string {
  *  run ~12x/s instead of once per token (which is O(n²) over a long answer). */
 const STREAM_FLUSH_MS = 80;
 
-const STATUS_LABELS: Record<SolveState, string> = {
-  idle: "就绪",
-  capturing: "正在截屏...",
-  streaming: "识别与解题中...",
-  done: "已完成",
-  error: "出错",
-};
+type UpdateStep = { state: "preparing" | "installing" } | UpdateProgressEvent;
+
+function formatUpdateStep(step: UpdateStep, t: Messages): string {
+  if ("state" in step) return step.state === "preparing" ? t.updatePreparing : t.updateInstalling;
+  return t.updateDownloading(step.percent);
+}
 
 /** Elements that keep their own mouse behaviour (clicking, typing, selecting answer text to copy).
  *  A press anywhere else moves the window. */
@@ -205,11 +194,11 @@ function handleWindowDragStart(e: React.MouseEvent<HTMLDivElement>) {
 const copyLabelTimers = new WeakMap<HTMLElement, number>();
 
 /** Shows the outcome of a copy on its button for a moment. */
-function flashCopyResult(btn: HTMLElement, result: string) {
+function flashCopyResult(btn: HTMLElement, result: string, label: string) {
   window.clearTimeout(copyLabelTimers.get(btn));
   btn.textContent = result;
   const timer = window.setTimeout(() => {
-    btn.textContent = COPY_CODE_LABEL;
+    btn.textContent = label;
   }, 1500);
   copyLabelTimers.set(btn, timer);
 }
@@ -237,29 +226,31 @@ function applyNativeOpacity(alpha: number) {
 
 /** Proxy address input with one-click presets for the usual Clash ports. */
 function ProxyField({
+  t,
   value,
   emptyMeans,
   onChange,
 }: {
+  t: Messages;
   value: string;
   emptyMeans: string;
   onChange: (value: string) => void;
 }) {
   return (
     <div className="form-group">
-      <label>代理地址（可选，如 Clash 代理接口）</label>
+      <label>{t.proxy}</label>
       <div className="input-with-btn">
         <input
           type="text"
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          placeholder={`http://127.0.0.1:7897（留空则${emptyMeans}）`}
+          placeholder={t.proxyPlaceholder(emptyMeans)}
         />
         <button
           type="button"
           className="btn"
           onClick={() => onChange("http://127.0.0.1:7897")}
-          title="填入 Clash Verge / 默认混合端口 7897"
+          title={t.proxy7897Title}
         >
           7897
         </button>
@@ -267,19 +258,17 @@ function ProxyField({
           type="button"
           className="btn"
           onClick={() => onChange("http://127.0.0.1:7890")}
-          title="填入 Clash 经典默认端口 7890"
+          title={t.proxy7890Title}
         >
           7890
         </button>
         {value && (
           <button type="button" className="btn" onClick={() => onChange("")}>
-            清空
+            {t.clear}
           </button>
         )}
       </div>
-      <span className="field-hint">
-        支持 http:// / socks5:// 或直接填 127.0.0.1:7897，已自动放行 localhost / 127.0.0.1 本地回环。
-      </span>
+      <span className="field-hint">{t.proxyHint}</span>
     </div>
   );
 }
@@ -297,12 +286,14 @@ const CUSTOM_MODEL = "<custom>";
 /** Model picker filled from the CLI. Models the CLI does not list (e.g. behind a relay) can still
  *  be entered by hand. */
 function CliModelField({
+  t,
   provider,
   value,
   list,
   onChange,
   onRefresh,
 }: {
+  t: Messages;
   provider: CliProvider;
   value: string;
   list: CliModelList | undefined;
@@ -317,14 +308,14 @@ function CliModelField({
   const isListed = !current || models.some((m) => m.id === current);
 
   let hint = "";
-  if (loading) hint = `正在从本机 ${binaryName} 获取模型列表…`;
+  if (loading) hint = t.cliModelsLoading(binaryName);
   else if (list?.error) {
-    hint = `获取模型列表失败，当前显示${list.models ? "上次获取的" : "内置"}列表：${list.error}`;
-  } else if (list?.models) hint = `已从本机 ${binaryName} 获取 ${list.models.length} 个模型`;
+    hint = t.cliModelsFailed(Boolean(list.models), list.error);
+  } else if (list?.models) hint = t.cliModelsLoaded(binaryName, list.models.length);
 
   return (
     <div className="form-group">
-      <label>{label} 模型</label>
+      <label>{t.cliModel(label)}</label>
       <div className="input-with-btn">
         <select
           value={custom ? CUSTOM_MODEL : current}
@@ -334,17 +325,17 @@ function CliModelField({
             if (picked !== CUSTOM_MODEL) onChange(picked);
           }}
         >
-          <option value="">CLI 默认模型</option>
+          <option value="">{t.cliModelDefault}</option>
           {!isListed && !custom && <option value={current}>{current}</option>}
           {models.map((m) => (
             <option key={m.id} value={m.id}>
               {m.label === m.id ? m.id : `${m.label} (${m.id})`}
             </option>
           ))}
-          <option value={CUSTOM_MODEL}>自定义模型 ID…</option>
+          <option value={CUSTOM_MODEL}>{t.cliModelCustom}</option>
         </select>
         <button type="button" className="btn" onClick={onRefresh} disabled={loading}>
-          {loading ? "获取中..." : "刷新列表"}
+          {loading ? t.cliModelsRefreshing : t.cliModelsRefresh}
         </button>
       </div>
       {custom && (
@@ -353,7 +344,7 @@ function CliModelField({
           autoFocus
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          placeholder="填写完整模型 ID（留空使用 CLI 默认模型）"
+          placeholder={t.cliModelCustomPlaceholder}
         />
       )}
       {hint && (
@@ -428,9 +419,13 @@ export default function App() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   /** The version the user does not want to hear about again until the next start. */
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
-  const [updateStep, setUpdateStep] = useState<string | null>(null);
+  const [updateStep, setUpdateStep] = useState<UpdateStep | null>(null);
   const [updateCheck, setUpdateCheck] = useState<{ ok: boolean; msg: string } | null>(null);
   const [cliModels, setCliModels] = useState<Partial<Record<CliProvider, CliModelList>>>({});
+
+  const [startLanguage] = useState(initialUiLanguage);
+  const uiLanguage = sessionInfo?.ui_language ?? startLanguage;
+  const t = MESSAGES[uiLanguage];
 
   const requestGateRef = useRef(new RequestGate());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -451,6 +446,11 @@ export default function App() {
   const unsavedSettingsRef = useRef(false);
 
   useEffect(() => {
+    document.documentElement.lang = uiLanguage === "zh" ? "zh-CN" : "en";
+    if (sessionInfo) rememberUiLanguage(uiLanguage);
+  }, [sessionInfo, uiLanguage]);
+
+  useEffect(() => {
     unsavedSettingsRef.current = hasUnsavedChanges(config, draftConfig);
   }, [config, draftConfig]);
 
@@ -469,7 +469,7 @@ export default function App() {
         setAppVersion(version);
         setConfigLoaded(true);
       } catch (err) {
-        setErrorMsg(`初始化读取配置失败: ${String(err)}`);
+        setErrorMsg(t.loadFailed(String(err)));
       }
     })();
   }, []);
@@ -570,9 +570,7 @@ export default function App() {
         }),
         register<UpdateProgressEvent>("update-progress", (event) => {
           const { percent } = event.payload;
-          setUpdateStep(
-            percent === 100 ? "正在安装" : `正在下载${percent === null ? "" : ` ${percent}%`}`,
-          );
+          setUpdateStep(percent === 100 ? { state: "installing" } : { percent });
         }),
         register<ShotsUpdatedEvent>("shots-updated", (event) => {
           const p = event.payload;
@@ -706,12 +704,12 @@ export default function App() {
   }, [showSettings, config.window_opacity]);
 
   const historyRenderedHtml = useMemo(
-    () => historyTurns.map((turn) => renderMarkdown(turn.answer)),
-    [historyTurns],
+    () => historyTurns.map((turn) => renderMarkdown(turn.answer, uiLanguage)),
+    [historyTurns, uiLanguage],
   );
   const renderedHtml = useMemo(
-    () => renderMarkdown(answerText, solveState === "streaming"),
-    [answerText, solveState],
+    () => renderMarkdown(answerText, uiLanguage, solveState === "streaming"),
+    [answerText, uiLanguage, solveState],
   );
 
   const handleScroll = () => {
@@ -729,9 +727,9 @@ export default function App() {
     if (!encoded) return;
     try {
       await navigator.clipboard.writeText(decodeURIComponent(encoded));
-      flashCopyResult(btn, "已复制 ✓");
+      flashCopyResult(btn, t.copied, t.copyCode);
     } catch {
-      flashCopyResult(btn, "复制失败");
+      flashCopyResult(btn, t.copyFailed, t.copyCode);
     }
   };
 
@@ -748,7 +746,7 @@ export default function App() {
       await invoke("regenerate_with_language", { language: newLang });
     } catch (err) {
       showSetting({ language: previous });
-      setErrorMsg(`切换语言失败: ${String(err)}`);
+      setErrorMsg(t.languageFailed(String(err)));
     }
   };
 
@@ -759,7 +757,7 @@ export default function App() {
       lastSentHeightRef.current = 0;
       scheduleAutoResize();
     } catch (err) {
-      setErrorMsg(`恢复自动高度失败: ${String(err)}`);
+      setErrorMsg(t.autoHeightFailed(String(err)));
     }
   };
 
@@ -769,7 +767,7 @@ export default function App() {
     try {
       await invoke("set_click_through", { enabled: true });
     } catch (err) {
-      setErrorMsg(`开启鼠标穿透失败: ${String(err)}`);
+      setErrorMsg(t.clickThroughFailed(String(err)));
     }
   };
 
@@ -780,7 +778,7 @@ export default function App() {
       await invoke("set_always_on_top", { enabled: next });
     } catch (err) {
       showSetting({ always_on_top: !next });
-      setErrorMsg(`切换置顶状态失败: ${String(err)}`);
+      setErrorMsg(t.pinFailed(String(err)));
     }
   };
 
@@ -813,8 +811,20 @@ export default function App() {
       setConfig((prev) => ({ ...prev, window_opacity: clamped }));
       setDraftConfig((prev) => ({ ...prev, window_opacity: clamped }));
     } catch (err) {
-      setErrorMsg(`保存透明度失败: ${String(err)}`);
+      setErrorMsg(t.opacityFailed(String(err)));
     }
+  };
+
+  const openSettings = () => {
+    setDraftConfig(config);
+    setTestResult(null);
+    setUpdateCheck(null);
+    setShowSettings(true);
+  };
+
+  const closeSettings = () => {
+    applyNativeOpacity(config.window_opacity);
+    setShowSettings(false);
   };
 
   const handleSaveSettings = async () => {
@@ -826,9 +836,11 @@ export default function App() {
       lastSavedOpacityRef.current = Math.round(settings.window_opacity * 100) / 100;
       setConfig(settings);
       setSessionInfo(updatedInfo);
+      // The backend's notes and errors in there are in the previous language.
+      if (updatedInfo.ui_language !== uiLanguage) setCliModels({});
       setShowSettings(false);
     } catch (err) {
-      setTestResult({ ok: false, msg: `保存失败: ${String(err)}` });
+      setTestResult({ ok: false, msg: t.saveFailed(String(err)) });
     }
   };
 
@@ -867,7 +879,7 @@ export default function App() {
     }
   };
 
-  // Ask a CLI for its models the first time its settings are shown; "刷新列表" asks again.
+  // Ask a CLI for its models the first time its settings are shown; the refresh button asks again.
   useEffect(() => {
     const provider = draftConfig.provider;
     if (!showSettings || !isCliProvider(provider)) return;
@@ -891,27 +903,27 @@ export default function App() {
   }, [configLoaded, config.check_updates]);
 
   const handleCheckUpdate = async () => {
-    setUpdateCheck({ ok: true, msg: "正在检查…" });
+    setUpdateCheck({ ok: true, msg: t.checkingUpdate });
     try {
       const found = await findUpdate();
       setDismissedUpdate(null);
       setUpdateCheck({
         ok: true,
-        msg: found ? `发现新版本 v${found.version}，见窗口上方的提示` : "当前已是最新版本",
+        msg: found ? t.updateFound(found.version) : t.upToDate,
       });
     } catch (err) {
-      setUpdateCheck({ ok: false, msg: `检查更新失败：${String(err)}` });
+      setUpdateCheck({ ok: false, msg: t.checkUpdateFailed(String(err)) });
     }
   };
 
   const handleInstallUpdate = async () => {
     setErrorMsg(null);
-    setUpdateStep("正在准备下载");
+    setUpdateStep({ state: "preparing" });
     try {
       await invoke("install_update");
     } catch (err) {
       setUpdateStep(null);
-      setErrorMsg(`更新失败：${String(err)}`);
+      setErrorMsg(t.updateFailed(String(err)));
     }
   };
 
@@ -924,7 +936,7 @@ export default function App() {
       setDraftConfig(updated);
       setErrorMsg(null);
     } catch (err) {
-      setErrorMsg(`切换后端失败: ${String(err)}`);
+      setErrorMsg(t.providerFailed(String(err)));
     }
   };
 
@@ -938,10 +950,10 @@ export default function App() {
   const handleCopyFull = async () => {
     const parts: string[] = [];
     for (const turn of historyTurns) {
-      if (turn.user_text) parts.push(`【提问】\n${turn.user_text}`);
+      if (turn.user_text) parts.push(`${t.copiedQuestion}\n${turn.user_text}`);
       if (turn.answer) parts.push(turn.answer);
     }
-    if (activeUserText) parts.push(`【提问】\n${activeUserText}`);
+    if (activeUserText) parts.push(`${t.copiedQuestion}\n${activeUserText}`);
     if (answerText) parts.push(answerText);
     const fullText = parts.join("\n\n---\n\n");
     if (!fullText) return;
@@ -950,7 +962,7 @@ export default function App() {
       setCopiedFull(true);
       setTimeout(() => setCopiedFull(false), 1500);
     } catch (err) {
-      setErrorMsg(`复制失败: ${String(err)}`);
+      setErrorMsg(t.copyFullFailed(String(err)));
     }
   };
 
@@ -967,7 +979,7 @@ export default function App() {
       await invoke("submit_text_prompt", { text, followUp });
     } catch (err) {
       setComposerText((typed) => typed || text);
-      setErrorMsg(`发送失败: ${String(err)}`);
+      setErrorMsg(t.sendFailed(String(err)));
     }
   };
 
@@ -983,12 +995,14 @@ export default function App() {
   const clickThroughHotkeyActive =
     !!config.hotkey_click_through.trim() &&
     !!sessionInfo?.global_shortcut_supported &&
-    sessionInfo.registered_hotkeys.some((h) => h.startsWith("鼠标穿透:"));
-  let clickThroughExitHint = "可在托盘菜单中关闭";
+    sessionInfo.registered_hotkeys.includes("click_through");
+  let clickThroughExitHint = t.exitByTray;
   if (clickThroughHotkeyActive) {
-    clickThroughExitHint = `按 ${config.hotkey_click_through} 关闭`;
+    clickThroughExitHint = t.exitByHotkey(config.hotkey_click_through);
   } else if (sessionInfo?.http_port) {
-    clickThroughExitHint = `可在托盘菜单中关闭，或运行 curl "http://127.0.0.1:${sessionInfo.http_port}/click-through?token=${config.http_token}"`;
+    clickThroughExitHint = t.exitByCurl(
+      `curl "http://127.0.0.1:${sessionInfo.http_port}/click-through?token=${config.http_token}"`,
+    );
   }
 
   const activeOpacity = showSettings
@@ -1004,7 +1018,7 @@ export default function App() {
           <div className="titlebar-left">
             <span className={`status-dot ${solveState}`} />
             <span className="brand">SSolver</span>
-            <span className="status-text">{STATUS_LABELS[solveState]}</span>
+            <span className="status-text">{t.status[solveState]}</span>
           </div>
 
           <div className="titlebar-actions">
@@ -1013,45 +1027,37 @@ export default function App() {
                 type="button"
                 className="btn btn-icon"
                 onClick={() => void handleResumeAutoHeight()}
-                title="窗口高度已手动调整并保持不变，点击恢复随内容自动伸缩"
+                title={t.autoHeightTitle}
               >
-                自动高度
+                {t.autoHeight}
               </button>
             )}
 
             <button
               type="button"
               className="btn btn-icon"
-              onClick={() => {
-                setDraftConfig(config);
-                setTestResult(null);
-                setUpdateCheck(null);
-                setShowSettings((v) => {
-                  if (v) applyNativeOpacity(config.window_opacity);
-                  return !v;
-                });
-              }}
-              title="设置"
+              onClick={showSettings ? closeSettings : openSettings}
+              title={t.settings}
             >
-              设置
+              {t.settings}
             </button>
 
             <button
               type="button"
               className="btn btn-icon"
               onClick={() => void invoke("hide_window")}
-              title={`隐藏到托盘 (${config.hotkey_toggle} / Esc)`}
+              title={t.hideTitle(config.hotkey_toggle)}
             >
-              隐藏
+              {t.hide}
             </button>
 
             <button
               type="button"
               className="btn btn-icon btn-danger"
               onClick={() => void invoke("quit_app")}
-              title="彻底退出 SSolver（结束后台进程与快捷键监听）"
+              title={t.quitTitle}
             >
-              退出
+              {t.quit}
             </button>
           </div>
         </div>
@@ -1060,7 +1066,7 @@ export default function App() {
           <div className="titlebar-controls-left">
             <select
               className="lang-select"
-              title="参考代码默认语言"
+              title={t.codeLanguageTitle}
               value={config.language}
               onChange={(e) => void handleLanguageChange(e.target.value)}
               disabled={isBusy}
@@ -1077,9 +1083,9 @@ export default function App() {
               className="btn btn-primary"
               onClick={() => void invoke("capture_and_solve")}
               disabled={solveState === "capturing"}
-              title={`全屏截图并解题 (${config.hotkey_solve})`}
+              title={t.solveTitle(config.hotkey_solve)}
             >
-              全屏解题
+              {t.solve}
             </button>
 
             <button
@@ -1087,31 +1093,31 @@ export default function App() {
               className="btn"
               onClick={() => void invoke("append_capture")}
               disabled={solveState === "capturing"}
-              title={`追加当前屏截图到本题并自动重新解题 (${config.hotkey_append})`}
+              title={t.appendTitle(config.hotkey_append)}
             >
-              +追加
+              {t.append}
             </button>
 
             <button
               type="button"
               className={`btn btn-icon ${config.always_on_top ? "btn-pinned" : ""}`}
               onClick={() => void handleToggleAlwaysOnTop()}
-              title={config.always_on_top ? "已开启始终置顶（点击取消）" : "未置顶（点击开启始终悬浮在最上方）"}
+              title={config.always_on_top ? t.pinnedTitle : t.unpinnedTitle}
             >
-              置顶
+              {t.pin}
             </button>
 
             <button
               type="button"
               className="btn btn-icon"
               onClick={() => void handleEnableClickThrough()}
-              title={`开启鼠标穿透：浮窗只做透明显示，点击和滚轮直接作用于下方窗口。开启后${clickThroughExitHint}`}
+              title={t.clickThroughTitle(clickThroughExitHint)}
             >
-              穿透
+              {t.clickThrough}
             </button>
           </div>
 
-          <div className="opacity-control" title={`浮窗透明度 ${Math.round(activeOpacity * 100)}%`}>
+          <div className="opacity-control" title={t.opacityTitle(Math.round(activeOpacity * 100))}>
             <input
               type="range"
               className="opacity-slider"
@@ -1133,7 +1139,7 @@ export default function App() {
         {/* Click-through: the overlay cannot be clicked, so say clearly how to get out of it */}
         {config.click_through && (
           <div className="banner banner-click-through">
-            <span>鼠标穿透中：点击和滚轮直接作用于下方窗口，{clickThroughExitHint}</span>
+            <span>{t.clickThroughOn(clickThroughExitHint)}</span>
           </div>
         )}
 
@@ -1142,7 +1148,7 @@ export default function App() {
           <div className="banner banner-warning">
             <span>{sessionInfo.config_warning}</span>
             <button type="button" className="btn" onClick={() => setConfigWarningDismissed(true)}>
-              知道了
+              {t.gotIt}
             </button>
           </div>
         )}
@@ -1151,9 +1157,9 @@ export default function App() {
           <div className="banner banner-update">
             <span>
               {updateStep
-                ? `${updateStep}（v${update.version}），完成后会自动重启`
-                : `新版本 v${update.version} 已发布，当前为 v${appVersion}。`}
-              {!update.installable && `请到 ${RELEASES_URL} 下载`}
+                ? t.updateProgress(formatUpdateStep(updateStep, t), update.version)
+                : t.updateAvailable(update.version, appVersion)}
+              {!update.installable && t.updateByHand(RELEASES_URL)}
             </span>
             {!updateStep && (
               <div className="banner-actions">
@@ -1163,7 +1169,7 @@ export default function App() {
                     className="btn btn-primary"
                     onClick={() => void handleInstallUpdate()}
                   >
-                    更新并重启
+                    {t.updateAndRestart}
                   </button>
                 )}
                 <button
@@ -1171,7 +1177,7 @@ export default function App() {
                   className="btn"
                   onClick={() => setDismissedUpdate(update.version)}
                 >
-                  以后再说
+                  {t.later}
                 </button>
               </div>
             )}
@@ -1184,17 +1190,14 @@ export default function App() {
             <span>
               {sessionInfo.hotkey_warnings[0]}
               {sessionInfo.hotkey_warnings.length > 1 &&
-                `（另有 ${sessionInfo.hotkey_warnings.length - 1} 条警告）`}
+                t.moreWarnings(sessionInfo.hotkey_warnings.length - 1)}
             </span>
             <button
               type="button"
               className="btn"
-              onClick={() => {
-                setDraftConfig(config);
-                setShowSettings(true);
-              }}
+              onClick={openSettings}
             >
-              查看详情
+              {t.showDetails}
             </button>
           </div>
         )}
@@ -1204,7 +1207,7 @@ export default function App() {
           <div className="banner banner-error">
             <span>{errorMsg}</span>
             <button type="button" className="btn" onClick={() => setErrorMsg(null)}>
-              关闭
+              {t.close}
             </button>
           </div>
         )}
@@ -1218,11 +1221,11 @@ export default function App() {
               <div
                 className="shot-chip"
                 key={`solved-${idx}`}
-                title={`当前题目已发送的截图：${shot.monitor_label}`}
+                title={t.shotTitle(shot.monitor_label)}
               >
-                <img src={shot.thumbnail_url} alt={`当前题截图 ${idx + 1}`} draggable={false} />
+                <img src={shot.thumbnail_url} alt={t.shotAlt(idx + 1)} draggable={false} />
                 <div className="shot-meta">
-                  <div>截图 #{idx + 1}</div>
+                  <div>{t.shot(idx + 1)}</div>
                   <div>
                     {shot.width}×{shot.height}
                   </div>
@@ -1237,16 +1240,16 @@ export default function App() {
                 className="btn btn-danger"
                 onClick={() => void invoke("stop_generation")}
               >
-                停止生成
+                {t.stop}
               </button>
             ) : (
               <button
                 type="button"
                 className="btn"
                 onClick={() => void invoke("regenerate_with_language", { language: config.language })}
-                title={`使用 ${config.language} 重新分析当前题目的全部截图`}
+                title={t.regenerateShotsTitle(config.language)}
               >
-                重生成
+                {t.regenerate}
               </button>
             )}
             <button
@@ -1256,7 +1259,7 @@ export default function App() {
                 void invoke("clear_session");
               }}
             >
-              清空
+              {t.clear}
             </button>
           </div>
         </div>
@@ -1271,7 +1274,7 @@ export default function App() {
         <div className="main-content-inner" ref={contentInnerRef}>
         {showSettings ? (
           <div className="settings-panel">
-            <h2>模型与快捷键设置</h2>
+            <h2>{t.settingsTitle}</h2>
 
             {sessionInfo?.hotkey_warnings.map((warning) => (
               <div className="field-hint warn" key={warning}>
@@ -1280,7 +1283,20 @@ export default function App() {
             ))}
 
             <div className="form-group">
-              <label>模型后端</label>
+              <label>{t.uiLanguage}</label>
+              <select
+                // The backend takes anything else, which only a file edited by hand has, for "auto".
+                value={["zh", "en"].includes(draftConfig.ui_language) ? draftConfig.ui_language : "auto"}
+                onChange={(e) => setDraftConfig({ ...draftConfig, ui_language: e.target.value })}
+              >
+                <option value="auto">{t.uiLanguageAuto}</option>
+                <option value="zh">简体中文</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label>{t.backend}</label>
               <select
                 value={draftConfig.provider}
                 onChange={(e) => {
@@ -1288,10 +1304,10 @@ export default function App() {
                   setDraftConfig({ ...draftConfig, provider: e.target.value });
                 }}
               >
-                <option value="openai">OpenAI 兼容 API（需要 Base URL / API Key）</option>
-                <option value="agy_cli">本机 agy CLI（免 API Key，复用 Gemini 登录额度）</option>
-                <option value="claude_cli">本机 Claude Code CLI（免 API Key，复用 claude 登录）</option>
-                <option value="codex_cli">本机 Codex CLI（免 API Key，复用 codex 登录）</option>
+                <option value="openai">{t.backendApi}</option>
+                <option value="agy_cli">{t.backendAgy}</option>
+                <option value="claude_cli">{t.backendClaude}</option>
+                <option value="codex_cli">{t.backendCodex}</option>
               </select>
             </div>
 
@@ -1308,6 +1324,7 @@ export default function App() {
                   <>
                     <CliModelField
                       key={provider}
+                      t={t}
                       provider={provider}
                       value={draftConfig[meta.modelField]}
                       list={cliModels[provider]}
@@ -1318,14 +1335,15 @@ export default function App() {
                     />
 
                     <ProxyField
+                      t={t}
                       value={currentProxy}
-                      emptyMeans="沿用系统环境"
+                      emptyMeans={t.proxyEmptyCli}
                       onChange={(proxy) => setDraftConfig({ ...draftConfig, [meta.proxyField]: proxy })}
                     />
 
                     <NumberField
-                      label="本机 CLI 超时（秒）"
-                      hint={`单次解答的最长耗时（${CLI_TIMEOUT_BOUNDS.min}–${CLI_TIMEOUT_BOUNDS.max}）；连续一半时间没有任何输出也会终止。`}
+                      label={t.cliTimeout}
+                      hint={t.cliTimeoutHint(CLI_TIMEOUT_BOUNDS.min, CLI_TIMEOUT_BOUNDS.max)}
                       bounds={CLI_TIMEOUT_BOUNDS}
                       step={60}
                       value={draftConfig.cli_timeout_secs}
@@ -1335,7 +1353,7 @@ export default function App() {
 
                     <div className="form-row">
                       <div className="form-group">
-                        <label>{meta.binaryName} CLI 路径</label>
+                        <label>{t.cliPath(meta.binaryName)}</label>
                         <input
                           type="text"
                           value={currentPath}
@@ -1349,13 +1367,13 @@ export default function App() {
                         />
                         <span className={`field-hint ${isAvailable ? "ok" : "warn"}`}>
                           {isAvailable
-                            ? `已检测到: ${resolvedPath}`
-                            : `未在默认路径检测到 ${meta.binaryName}，请确认已安装或填绝对路径`}
+                            ? t.cliFound(resolvedPath ?? "")
+                            : t.cliNotFound(meta.binaryName)}
                         </span>
                       </div>
 
                       <div className="form-group">
-                        <label>默认参考代码语言</label>
+                        <label>{t.codeLanguage}</label>
                         <select
                           value={draftConfig.language}
                           onChange={(e) =>
@@ -1376,7 +1394,7 @@ export default function App() {
             ) : (
               <>
                 <div className="form-group">
-                  <label>OpenAI 兼容 API Base URL</label>
+                  <label>{t.baseUrl}</label>
                   <input
                     type="text"
                     value={draftConfig.api_base_url}
@@ -1388,7 +1406,7 @@ export default function App() {
                 </div>
 
                 <div className="form-group">
-                  <label>API Key（留空时自动读取环境变量 OPENAI_API_KEY）</label>
+                  <label>{t.apiKey}</label>
                   <div className="input-with-btn">
                     <input
                       type={showApiKey ? "text" : "password"}
@@ -1403,20 +1421,21 @@ export default function App() {
                       className="btn"
                       onClick={() => setShowApiKey((v) => !v)}
                     >
-                      {showApiKey ? "隐藏" : "显示"}
+                      {showApiKey ? t.hide : t.show}
                     </button>
                   </div>
                 </div>
 
                 <ProxyField
+                  t={t}
                   value={draftConfig.api_proxy}
-                  emptyMeans="沿用环境变量或 Windows 系统代理"
+                  emptyMeans={t.proxyEmptyApi}
                   onChange={(proxy) => setDraftConfig({ ...draftConfig, api_proxy: proxy })}
                 />
 
                 <div className="form-row">
                   <div className="form-group">
-                    <label>视觉模型名称</label>
+                    <label>{t.model}</label>
                     <input
                       type="text"
                       value={draftConfig.model}
@@ -1428,7 +1447,7 @@ export default function App() {
                   </div>
 
                   <div className="form-group">
-                    <label>默认参考代码语言</label>
+                    <label>{t.codeLanguage}</label>
                     <select
                       value={draftConfig.language}
                       onChange={(e) =>
@@ -1448,20 +1467,20 @@ export default function App() {
 
             <div className="form-row">
               <div className="form-group">
-                <label>截屏范围</label>
+                <label>{t.captureMode}</label>
                 <select
                   value={draftConfig.capture_mode}
                   onChange={(e) =>
                     setDraftConfig({ ...draftConfig, capture_mode: e.target.value })
                   }
                 >
-                  <option value="active_monitor">鼠标所在显示器</option>
-                  <option value="all_monitors">全部显示器（每个显示器一张截图）</option>
+                  <option value="active_monitor">{t.captureActive}</option>
+                  <option value="all_monitors">{t.captureAll}</option>
                 </select>
               </div>
 
               <NumberField
-                label="本地 HTTP 端口 (Wayland/CLI 触发)"
+                label={t.httpPort}
                 bounds={HTTP_PORT_BOUNDS}
                 value={draftConfig.http_port}
                 emptyValue={config.http_port}
@@ -1471,7 +1490,7 @@ export default function App() {
 
             <div className="form-row">
               <div className="form-group">
-                <label>全屏解题快捷键</label>
+                <label>{t.hotkeySolve}</label>
                 <input
                   type="text"
                   value={draftConfig.hotkey_solve}
@@ -1481,7 +1500,7 @@ export default function App() {
                 />
               </div>
               <div className="form-group">
-                <label>追加截屏快捷键（追加并自动解题）</label>
+                <label>{t.hotkeyAppend}</label>
                 <input
                   type="text"
                   value={draftConfig.hotkey_append}
@@ -1494,7 +1513,7 @@ export default function App() {
 
             <div className="form-row">
               <div className="form-group">
-                <label>显示 / 隐藏浮窗快捷键</label>
+                <label>{t.hotkeyToggle}</label>
                 <input
                   type="text"
                   value={draftConfig.hotkey_toggle}
@@ -1504,7 +1523,7 @@ export default function App() {
                 />
               </div>
               <div className="form-group">
-                <label>鼠标穿透开关快捷键</label>
+                <label>{t.hotkeyClickThrough}</label>
                 <input
                   type="text"
                   value={draftConfig.hotkey_click_through}
@@ -1517,9 +1536,7 @@ export default function App() {
 
             <div className="form-row">
               <div className="form-group">
-                <label>
-                  浮窗透明度 ({Math.round(draftConfig.window_opacity * 100)}%)
-                </label>
+                <label>{t.opacity(Math.round(draftConfig.window_opacity * 100))}</label>
                 <input
                   type="range"
                   min={0.15}
@@ -1534,7 +1551,7 @@ export default function App() {
                 />
               </div>
               <div className="form-group">
-                <label>窗口层级</label>
+                <label>{t.windowLayer}</label>
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
@@ -1546,7 +1563,7 @@ export default function App() {
                       })
                     }
                   />
-                  <span>始终悬浮在最上方 (Always on Top)</span>
+                  <span>{t.alwaysOnTop}</span>
                 </label>
                 <label className="checkbox-row">
                   <input
@@ -1559,7 +1576,7 @@ export default function App() {
                       })
                     }
                   />
-                  <span>鼠标穿透（保存后浮窗不再响应鼠标，用 {draftConfig.hotkey_click_through || "快捷键"} 关闭）</span>
+                  <span>{t.clickThroughSetting(draftConfig.hotkey_click_through)}</span>
                 </label>
                 <label className="checkbox-row">
                   <input
@@ -1572,13 +1589,13 @@ export default function App() {
                       })
                     }
                   />
-                  <span>截屏/录屏隐身（Windows 下排除捕获且截屏不闪烁，不支持时自动回退临时隐藏）</span>
+                  <span>{t.excludeFromCapture}</span>
                 </label>
               </div>
             </div>
 
             <div className="form-group">
-              <label>附加 Prompt 指令（可选）</label>
+              <label>{t.extraPrompt}</label>
               <textarea
                 rows={2}
                 value={draftConfig.extra_instruction}
@@ -1588,12 +1605,12 @@ export default function App() {
                     extra_instruction: e.target.value,
                   })
                 }
-                placeholder="例如：代码请使用 C++20 语法，变量命名尽量简洁。"
+                placeholder={t.extraPromptPlaceholder}
               />
             </div>
 
             <div className="form-group">
-              <label>软件更新（当前版本 v{appVersion}）</label>
+              <label>{t.updates(appVersion)}</label>
               <div className="update-row">
                 <label className="checkbox-row">
                   <input
@@ -1603,7 +1620,7 @@ export default function App() {
                       setDraftConfig({ ...draftConfig, check_updates: e.target.checked })
                     }
                   />
-                  <span>启动时及每天自动检查新版本（访问 github.com）</span>
+                  <span>{t.autoUpdateCheck}</span>
                 </label>
                 <button
                   type="button"
@@ -1611,7 +1628,7 @@ export default function App() {
                   onClick={() => void handleCheckUpdate()}
                   disabled={updateStep !== null}
                 >
-                  检查更新
+                  {t.checkUpdate}
                 </button>
               </div>
               {updateCheck && (
@@ -1634,38 +1651,36 @@ export default function App() {
                 onClick={() => void handleTestConnection()}
                 disabled={testingConn}
               >
-                {testingConn ? "测试中..." : "测试连接"}
+                {testingConn ? t.testing : t.testConnection}
               </button>
 
               <div style={{ display: "flex", gap: "6px" }}>
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => {
-                    applyNativeOpacity(config.window_opacity);
-                    setShowSettings(false);
-                  }}
+                  onClick={closeSettings}
                 >
-                  取消
+                  {t.cancel}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary"
                   onClick={() => void handleSaveSettings()}
                 >
-                  保存配置
+                  {t.save}
                 </button>
               </div>
             </div>
 
             <div className="cli-box">
               <div>
-                系统环境：{sessionInfo?.os} / {sessionInfo?.session_type} (
-                {sessionInfo?.desktop}) | 配置文件：{sessionInfo?.config_path}
+                {sessionInfo &&
+                  t.environment(
+                    `${sessionInfo.os} / ${sessionInfo.session_type} (${sessionInfo.desktop})`,
+                    sessionInfo.config_path,
+                  )}
               </div>
-              <div style={{ marginTop: "6px" }}>
-                Linux Wayland 系统快捷键可绑定以下触发命令（需携带访问令牌，修改端口后需重启应用生效）：
-              </div>
+              <div style={{ marginTop: "6px" }}>{t.curlHint}</div>
               {(["solve", "append", "toggle", "click-through"] as const).map((action) => (
                 <code key={action} style={{ display: "block" }}>
                   curl -s "http://127.0.0.1:{draftConfig.http_port || config.http_port}/{action}?token=
@@ -1678,7 +1693,7 @@ export default function App() {
           <div>
             <div className="answer-toolbar">
               <span className="answer-badge">
-                {formatProviderBadge(config)} · 默认语言：{config.language}
+                {t.answerBadge(formatProviderBadge(config, t), config.language)}
               </span>
               <div className="answer-toolbar-actions">
                 {solvedShots.length === 0 && (
@@ -1689,7 +1704,7 @@ export default function App() {
                         className="btn btn-danger"
                         onClick={() => void invoke("stop_generation")}
                       >
-                        停止生成
+                        {t.stop}
                       </button>
                     ) : (
                       <button
@@ -1698,9 +1713,9 @@ export default function App() {
                         onClick={() =>
                           void invoke("regenerate_with_language", { language: config.language })
                         }
-                        title={`使用 ${config.language} 重新回答当前问题`}
+                        title={t.regenerateTextTitle(config.language)}
                       >
-                        重生成
+                        {t.regenerate}
                       </button>
                     )}
                     <button
@@ -1708,7 +1723,7 @@ export default function App() {
                       className="btn"
                       onClick={() => void invoke("clear_session")}
                     >
-                      清空
+                      {t.clear}
                     </button>
                   </>
                 )}
@@ -1718,7 +1733,7 @@ export default function App() {
                     className="btn"
                     onClick={() => void handleCopyFull()}
                   >
-                    {copiedFull ? "已复制全文 ✓" : "复制全文"}
+                    {copiedFull ? t.copiedFull : t.copyFull}
                   </button>
                 )}
               </div>
@@ -1730,7 +1745,7 @@ export default function App() {
                 )}
                 {turn.reasoning && (
                   <details className="reasoning-block">
-                    <summary>思考过程（{turn.reasoning.length} 字）</summary>
+                    <summary>{t.thoughts(turn.reasoning.length)}</summary>
                     <pre>{turn.reasoning}</pre>
                   </details>
                 )}
@@ -1749,7 +1764,7 @@ export default function App() {
             {reasoningText && (
               <details className="reasoning-block" open={!answerText}>
                 <summary>
-                  {answerText ? "思考过程" : "思考中…"}（{reasoningText.length} 字）
+                  {answerText ? t.thoughts(reasoningText.length) : t.thinking(reasoningText.length)}
                 </summary>
                 <pre>{reasoningText}</pre>
               </details>
@@ -1763,35 +1778,36 @@ export default function App() {
             ) : solveState === "streaming" ? (
               <div className="streaming-placeholder">
                 <span className="status-dot streaming" />
-                <span>{formatStreamingStatus(config, solvedShots.length > 0)}</span>
+                <span>{formatStreamingStatus(config, solvedShots.length > 0, t)}</span>
               </div>
             ) : null}
           </div>
         ) : (
           <div className="welcome-card">
-            <h2>快捷键全屏识题助手</h2>
+            <h2>{t.welcomeTitle}</h2>
             <p>
-              切到浏览器、IDE 或 PDF 题目页面后，直接按快捷键自动隐藏本窗口、截取全屏并识别题目，给出解题思路与{" "}
-              <strong>{config.language}</strong> 参考代码。
+              {t.welcomeBefore}
+              <strong>{config.language}</strong>
+              {t.welcomeAfter}
             </p>
 
             <div className="shortcut-grid">
               <kbd>{config.hotkey_solve}</kbd>
-              <span>开启新题：隐藏浮窗 → 截取当前屏 → 识别并输出思路与代码</span>
+              <span>{t.solveHotkey}</span>
 
               <kbd>{config.hotkey_append}</kbd>
-              <span>追加后续截图：滚屏后自动合并本题已有截图并立即重新解题</span>
+              <span>{t.appendHotkey}</span>
 
               <kbd>{config.hotkey_toggle}</kbd>
-              <span>显示 / 隐藏悬浮窗（窗内按 Esc 也可快速隐藏）</span>
+              <span>{t.toggleHotkey}</span>
 
               <kbd>{config.hotkey_click_through}</kbd>
-              <span>开 / 关鼠标穿透（开启后点击直达下方窗口，浮窗只做透明显示）</span>
+              <span>{t.clickThroughHotkey}</span>
             </div>
 
             {needsApiKey && (
               <div className="api-callout">
-                <span>尚未配置 API Key，可填写接口信息或直接复用本机已登录 CLI。</span>
+                <span>{t.noApiKey}</span>
                 <div className="callout-actions">
                   {sessionInfo?.agy_available && (
                     <button
@@ -1799,7 +1815,7 @@ export default function App() {
                       className="btn"
                       onClick={() => void handleSwitchProvider("agy_cli")}
                     >
-                      用 agy CLI
+                      {t.useCli("agy CLI")}
                     </button>
                   )}
                   {sessionInfo?.claude_available && (
@@ -1808,7 +1824,7 @@ export default function App() {
                       className="btn"
                       onClick={() => void handleSwitchProvider("claude_cli")}
                     >
-                      用 Claude CLI
+                      {t.useCli("Claude CLI")}
                     </button>
                   )}
                   {sessionInfo?.codex_available && (
@@ -1817,18 +1833,15 @@ export default function App() {
                       className="btn"
                       onClick={() => void handleSwitchProvider("codex_cli")}
                     >
-                      用 Codex CLI
+                      {t.useCli("Codex CLI")}
                     </button>
                   )}
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => {
-                      setDraftConfig(config);
-                      setShowSettings(true);
-                    }}
+                    onClick={openSettings}
                   >
-                    立即配置
+                    {t.configureNow}
                   </button>
                 </div>
               </div>
@@ -1847,14 +1860,10 @@ export default function App() {
             value={composerText}
             placeholder={
               hasConversation
-                ? "追问，或输入新题（Enter 追问）"
-                : "输入题目或问题（Enter 发送，Shift+Enter 换行）"
+                ? t.followUpPlaceholder
+                : t.questionPlaceholder
             }
-            title={
-              hasConversation
-                ? "继续追问上一个回答，或输入新题后点「作为新题」。Enter 追问，Shift+Enter 换行"
-                : undefined
-            }
+            title={hasConversation ? t.followUpInputTitle : t.questionInputTitle}
             onChange={(e) => {
               setComposerText(e.target.value);
               const el = e.currentTarget;
@@ -1875,9 +1884,9 @@ export default function App() {
                 className="btn"
                 disabled={!composerText.trim() || solveState === "capturing"}
                 onClick={() => void handleSubmitComposer(false)}
-                title="清空当前截图与对话上下文，作为一道新题发送"
+                title={t.asNewTitle}
               >
-                作为新题
+                {t.asNew}
               </button>
             )}
             <button
@@ -1885,13 +1894,9 @@ export default function App() {
               className="btn btn-primary"
               disabled={!composerText.trim() || solveState === "capturing"}
               onClick={() => void handleSubmitComposer(hasConversation)}
-              title={
-                hasConversation
-                  ? "保留当前截图与历史回答上下文继续追问"
-                  : "直接发送文字题目给模型解答"
-              }
+              title={hasConversation ? t.followUpTitle : t.sendTitle}
             >
-              {hasConversation ? "继续追问" : "发送提问"}
+              {hasConversation ? t.followUp : t.send}
             </button>
           </div>
         </div>

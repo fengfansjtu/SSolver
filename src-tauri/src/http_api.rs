@@ -1,4 +1,5 @@
 use crate::config::{detect_session_type, AppConfig};
+use crate::i18n::tr;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -135,19 +136,36 @@ async fn handle_click_through(State(state): State<HttpState>) -> Json<Value> {
     Json(json!({ "ok": true, "action": "click-through" }))
 }
 
-/// Reserves the port of the local control API. The error is a message for the user: without the
-/// API, system shortcuts that call it (the only ones possible on Wayland) silently do nothing.
-pub fn bind_local(port: u16) -> Result<TcpListener, String> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
-        let reason = if e.kind() == std::io::ErrorKind::AddrInUse {
-            "该端口已被其他程序占用".to_string()
+/// Why the local control API is not available.
+#[derive(Debug)]
+pub struct BindError {
+    port: u16,
+    error: std::io::Error,
+}
+
+/// A message for the user: without the API, system shortcuts that call it (the only ones possible on
+/// Wayland) silently do nothing.
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let port = self.port;
+        let reason = if self.error.kind() == std::io::ErrorKind::AddrInUse {
+            tr!(
+                "该端口已被其他程序占用",
+                "the port is used by another program"
+            )
         } else {
-            e.to_string()
+            self.error.to_string()
         };
-        format!(
-            "本地 HTTP 接口启动失败（端口 {port}：{reason}），通过 curl 触发的快捷键不可用。请关闭占用端口的程序，或在设置中更换端口，然后重启 SSolver"
-        )
-    })
+        f.write_str(&tr!(
+            "本地 HTTP 接口启动失败（端口 {port}：{reason}），通过 curl 触发的快捷键不可用。请关闭占用端口的程序，或在设置中更换端口，然后重启 SSolver",
+            "The local HTTP API could not be started (port {port}: {reason}), so shortcuts that use curl do not work. Close the program that uses the port, or choose another port in the settings, then restart SSolver"
+        ))
+    }
+}
+
+/// Reserves the port of the local control API.
+pub fn bind_local(port: u16) -> Result<TcpListener, BindError> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| BindError { port, error })
 }
 
 pub fn spawn_http_server(state: HttpState, listener: TcpListener) {
@@ -303,7 +321,7 @@ mod tests {
     fn occupied_port_is_explained_to_the_user() {
         let taken = bind_local(0).unwrap();
         let port = taken.local_addr().unwrap().port();
-        let msg = bind_local(port).unwrap_err();
+        let msg = bind_local(port).unwrap_err().to_string();
         assert!(msg.contains(&port.to_string()), "{msg}");
         assert!(msg.contains("占用"), "{msg}");
     }

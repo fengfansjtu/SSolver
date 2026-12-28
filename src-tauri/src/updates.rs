@@ -2,6 +2,7 @@
 //! Packages are only accepted with a signature that matches the public key in `tauri.conf.json`.
 
 use crate::cli_process::normalize_proxy_url;
+use crate::i18n::tr;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use std::time::Duration;
@@ -34,11 +35,17 @@ pub async fn check(app: &AppHandle, proxy: &str) -> Result<Option<UpdateInfo>> {
 pub async fn download(app: &AppHandle, proxy: &str) -> Result<(Update, Vec<u8>)> {
     // Without this, the updater would put an AppImage in the place of a program built from source.
     if !is_installable() {
-        bail!("当前程序不是通过安装包安装的，无法自动更新");
+        bail!(tr!(
+            "当前程序不是通过安装包安装的，无法自动更新",
+            "This copy was not installed from a package, so it cannot update itself"
+        ));
     }
-    let update = find_update(app, proxy)
-        .await?
-        .ok_or_else(|| anyhow!("当前已是最新版本"))?;
+    let update = find_update(app, proxy).await?.ok_or_else(|| {
+        anyhow!(tr!(
+            "当前已是最新版本",
+            "This is already the latest version"
+        ))
+    })?;
 
     let mut downloaded = 0;
     let mut reported = None;
@@ -57,7 +64,12 @@ pub async fn download(app: &AppHandle, proxy: &str) -> Result<(Update, Vec<u8>)>
             || {},
         )
         .await
-        .context("下载或校验安装包失败")?;
+        .with_context(|| {
+            tr!(
+                "下载或校验安装包失败",
+                "Could not download or verify the package"
+            )
+        })?;
     Ok((update, package))
 }
 
@@ -66,7 +78,7 @@ pub async fn install(update: Update, package: Vec<u8>) -> Result<()> {
     // Blocks for as long as the system asks for the password.
     tauri::async_runtime::spawn_blocking(move || update.install(package))
         .await?
-        .context("安装失败")
+        .with_context(|| tr!("安装失败", "Installation failed"))
 }
 
 async fn find_update(app: &AppHandle, proxy: &str) -> Result<Option<Update>> {
@@ -77,11 +89,21 @@ async fn find_update(app: &AppHandle, proxy: &str) -> Result<Option<Update>> {
             .read_timeout(Duration::from_secs(30))
     });
     if let Some(proxy) = normalize_proxy_url(proxy) {
-        builder = builder.proxy(Url::parse(&proxy).context("代理地址无效")?);
+        builder = builder.proxy(
+            Url::parse(&proxy).with_context(|| tr!("代理地址无效", "Invalid proxy address"))?,
+        );
     }
     match builder.build()?.check().await {
-        Err(Error::ReleaseNotFound) => bail!("没有找到已发布的版本信息"),
-        found => found.context("读取最新版本信息失败"),
+        Err(Error::ReleaseNotFound) => bail!(tr!(
+            "没有找到已发布的版本信息",
+            "No published version was found"
+        )),
+        found => found.with_context(|| {
+            tr!(
+                "读取最新版本信息失败",
+                "Could not look up the latest version"
+            )
+        }),
     }
 }
 
