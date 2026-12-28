@@ -502,6 +502,13 @@ kbd {
   overflow-y: auto;
 }
 
+/* The box is one line high, so a hint that does not fit must not wrap. */
+.composer-input::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .composer-input:focus {
   border-color: var(--accent);
 }

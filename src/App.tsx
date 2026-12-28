@@ -1847,8 +1847,13 @@ export default function App() {
             value={composerText}
             placeholder={
               hasConversation
-                ? "继续追问上一个回答，或输入新题（Enter 追问，Shift+Enter 换行）"
-                : "直接输入题目或问题（Enter 发送，Shift+Enter 换行）"
+                ? "追问，或输入新题（Enter 追问）"
+                : "输入题目或问题（Enter 发送，Shift+Enter 换行）"
+            }
+            title={
+              hasConversation
+                ? "继续追问上一个回答，或输入新题后点「作为新题」。Enter 追问，Shift+Enter 换行"
+                : undefined
             }
             onChange={(e) => {
               setComposerText(e.target.value);
