@@ -6,6 +6,8 @@
 
 <p align="center"><a href="README.md">简体中文</a> | English</p>
 
+<p align="center"><a href="https://ssolver.cc.cd/en/"><b>Website and live demo</b></a> · <a href="https://github.com/fengfansjtu/SSolver/releases/latest">Download the latest version</a></p>
+
 A cross-platform (**Windows + Linux X11 / Wayland**) always-on-top overlay that reads problems off your screen and solves them, built with **Tauri v2 + Rust + React**.
 
 Press a global hotkey and SSolver hides its overlay, captures the current screen (or several captures for a long problem), and streams an answer from an **OpenAI-compatible vision model API**:
