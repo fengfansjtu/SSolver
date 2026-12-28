@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SSolver: one press, AI explains the problem</title>
+    <meta
+      name="description"
+      content="SSolver is an always-on-top overlay for Windows and Linux. Press a hotkey to capture the problem on your screen, and the vision model of your choice explains the approach, the complexity and the code. Free for noncommercial use."
+    />
+    <meta property="og:title" content="SSolver: one press, AI explains the problem" />
+    <meta property="og:description" content="An always-on-top problem-solving overlay for Windows and Linux." />
+    <meta property="og:type" content="website" />
+    <link rel="canonical" href="https://ssolver.cc.cd/en/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://ssolver.cc.cd/" />
+    <link rel="alternate" hreflang="en" href="https://ssolver.cc.cd/en/" />
+    <meta name="theme-color" content="#3569dc" />
+    <link rel="icon" type="image/png" href="../../src-tauri/icons/128x128.png" />
+    <link rel="stylesheet" href="../site.css" />
+    <script type="module" src="../site.ts"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+
+    <div class="field">
+      <header class="top wrap">
+        <a class="brand" href="#main">
+          <img src="../../src-tauri/icons/128x128.png" alt="" width="36" height="36" />
+          SSolver
+        </a>
+        <nav aria-label="Main">
+          <a class="nav-section" href="#models">Models</a>
+          <a class="nav-section" href="#download">Download</a>
+          <a class="nav-section" href="#faq">Questions</a>
+          <a href="https://github.com/fengfansjtu/SSolver">GitHub</a>
+          <a href="../" hreflang="zh-CN" lang="zh-CN">中文</a>
+        </nav>
+      </header>
+
+      <main id="main">
+        <section class="hero wrap">
+          <div class="pitch">
+            <h1>One press,<br />AI explains</h1>
+            <p class="lead">
+              SSolver floats on your desktop. It captures the problem on your screen, explains how to
+              solve it, then gives you reference code.
+            </p>
+
+            <button class="combo combo-main" type="button" data-action="solve">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">S</kbd>
+              <span class="visually-hidden">Capture and solve in the demo</span>
+            </button>
+            <p class="hint">
+              <span class="with-keyboard">Press these keys now and watch the demo solve one.</span>
+              <span class="without-keyboard">Tap the keys and watch the demo solve one.</span>
+            </p>
+
+            <div class="cta">
+              <a class="button" id="cta" href="#download">Download SSolver</a>
+              <span>Windows 10/11 and Linux, free for noncommercial use</span>
+            </div>
+          </div>
+
+          <figure class="demo">
+            <div class="screen" id="screen">
+              <div class="menubar">
+                <span>Problem of the day</span>
+                <button type="button" id="tray" data-action="toggle" title="Show or hide the overlay">
+                  <img src="../../src-tauri/icons/32x32.png" alt="Tray icon: show or hide the overlay" width="18" height="18" />
+                </button>
+              </div>
+              <!-- Scrollable, hence focusable. -->
+              <article class="problem" id="problem" tabindex="0" aria-label="Sample problem">
+                <div class="problem-first">
+                  <h2>Longest stable stretch</h2>
+                  <p>
+                    A sensor logged <i>n</i> readings in order. Reading <i>i</i> has the ID
+                    <i>a<sub>i</sub></i>.
+                  </p>
+                  <p>
+                    Find the longest run of consecutive readings with at most <i>k</i> different IDs.
+                  </p>
+                  <h3>Input</h3>
+                  <p><i>n</i> and <i>k</i>, then a line with the <i>n</i> integers <i>a<sub>i</sub></i>.</p>
+                  <h3>Output</h3>
+                  <p>One integer, the length of that run.</p>
+                  <p class="continues">Limits and sample are below ↓</p>
+                </div>
+                <div class="problem-second">
+                  <h3>Limits</h3>
+                  <p>1 ≤ <i>k</i> ≤ <i>n</i> ≤ 2×10<sup>5</sup><br />1 ≤ <i>a<sub>i</sub></i> ≤ 10<sup>9</sup></p>
+                  <h3>Sample input</h3>
+                  <pre>7 2
+1 2 1 3 3 1 2</pre>
+                  <h3>Sample output</h3>
+                  <pre>4</pre>
+                  <p>The longest run is 1 3 3 1.</p>
+                </div>
+              </article>
+              <iframe id="overlay" data-src="../overlay.html?lang=en" title="SSolver demo overlay" hidden></iframe>
+              <div class="shutter" id="shutter" aria-hidden="true"></div>
+            </div>
+            <figcaption>
+              This is SSolver’s real interface, which is in Chinese only for now. Drag it, switch the
+              code language, change its opacity. The answers were written in advance; no model is called.
+            </figcaption>
+          </figure>
+        </section>
+
+        <section class="more wrap" aria-label="More hotkeys">
+          <div>
+            <button class="combo" type="button" data-action="append">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">A</kbd>
+              <span class="visually-hidden">Add a screenshot in the demo</span>
+            </button>
+            <h2>Longer than one screen</h2>
+            <p>Scroll down and press again. The new capture joins the same problem, and everything is analysed together.</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="ask">
+              <kbd class="hot">Enter</kbd>
+              <span class="visually-hidden">Ask a follow-up question in the demo</span>
+            </button>
+            <h2>Still not clear</h2>
+            <p>Ask at the bottom of the overlay. It remembers the screenshots and earlier answers. You can also type in a new problem.</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="click-through">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">T</kbd>
+              <span class="visually-hidden">Turn click-through on or off in the demo</span>
+            </button>
+            <h2>In the way of the mouse</h2>
+            <p>With click-through on, clicks and scrolling reach the window below. Press again to turn it off.</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="toggle">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">H</kbd>
+              <span class="visually-hidden">Show or hide the overlay in the demo</span>
+            </button>
+            <h2>Not needed right now</h2>
+            <p>Hide the overlay. It takes no space in the taskbar either. Press again or click the tray icon to bring it back.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <section class="answer wrap">
+      <div class="answer-intro">
+        <h2>Understand first, code second</h2>
+        <p>
+          Every answer follows the same order. Stop reading as soon as you know enough to finish the
+          problem yourself.
+        </p>
+        <p>
+          Reference code is in C++ by default. Switch to Python, Java, Go, Rust or TypeScript and it
+          is generated again.
+        </p>
+      </div>
+      <div class="outline">
+        <h3>Programming problems</h3>
+        <ol>
+          <li><b>The problem and its key constraints</b>What is asked, the input, output and limits, and anything the screenshot leaves out or shows unclearly.</li>
+          <li><b>Approach</b>Why the algorithm is right, step by step, with common pitfalls and edge cases.</li>
+          <li><b>Complexity</b>Time and space.</li>
+          <li><b>Reference code</b>The most direct solution that fits the limits, with comments on the key steps. One click copies it.</li>
+        </ol>
+        <h3>Multiple choice, true or false, fill-in and concept questions</h3>
+        <ol>
+          <li><b>Answer</b>The conclusion, stated directly.</li>
+          <li><b>Explanation</b>Why it is right, and what is wrong with the other options.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="models" id="models">
+      <div class="wrap">
+        <h2>Bring your own model</h2>
+        <p class="section-lead">
+          SSolver does not come with a model and has no servers of its own. Enter an API, or use a
+          command-line tool you are already logged in to.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Backend</th>
+              <th scope="col">What you need</th>
+              <th scope="col">Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">OpenAI-compatible API</th>
+              <td>Base URL, model name and API key</td>
+              <td>Works with OpenAI, Gemini, OpenRouter and relays. Ollama or vLLM on your own computer needs no key.</td>
+            </tr>
+            <tr>
+              <th scope="row">Claude Code CLI</th>
+              <td><code>claude</code>, logged in</td>
+              <td>Can only read the screenshots. It cannot run commands or change files.</td>
+            </tr>
+            <tr>
+              <th scope="row">Codex CLI</th>
+              <td><code>codex</code>, logged in</td>
+              <td>Reads the screenshots in a read-only sandbox and saves no session.</td>
+            </tr>
+            <tr>
+              <th scope="row">Antigravity CLI</th>
+              <td><code>agy</code>, logged in</td>
+              <td>Uses the Gemini quota of your account.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note">The three command-line backends need no API key. Their available models are listed in the settings.</p>
+      </div>
+    </section>
+
+    <section class="download" id="download">
+      <div class="wrap">
+        <h2>Download SSolver<span id="version"></span></h2>
+        <div class="platforms">
+          <div>
+            <h3>Windows 10/11</h3>
+            <ul>
+              <li>
+                <a data-asset="-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>Installer .exe</b><span>Best for most people</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>Package .msi</b><span>For Windows Installer</span></a
+                >
+              </li>
+            </ul>
+          </div>
+          <div>
+            <h3>Linux</h3>
+            <ul>
+              <li>
+                <a data-asset=".deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.deb</b><span>Ubuntu, Debian</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.rpm</b><span>Fedora, openSUSE</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.AppImage</b><span>Other distributions</span></a
+                >
+              </li>
+            </ul>
+          </div>
+        </div>
+        <p class="download-note">
+          All packages are 64-bit (x86-64). After installing, choose a model backend in the settings
+          (<span lang="zh-CN">设置</span>), open a problem and press
+          <span class="nowrap">Alt+Shift+S</span>. SSolver tells you about new versions and updates
+          with one click.
+        </p>
+
+        <div class="wayland">
+          <div>
+            <h3>Two more steps on Wayland</h3>
+            <p>
+              Wayland does not let programs register global hotkeys. Bind this command in your
+              system’s shortcut settings instead. The full version with your token is at the bottom of
+              SSolver’s settings, ready to copy.
+            </p>
+            <p>
+              You also need a screenshot tool: <code>gnome-screenshot</code> on GNOME,
+              <code>spectacle</code> on KDE, <code>grim</code> on Hyprland and Sway.
+            </p>
+          </div>
+          <pre tabindex="0" aria-label="Command to solve the screen"><code># Solve the screen
+curl -s "http://127.0.0.1:18765/solve?token=<span>YOUR_TOKEN</span>"</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="faq wrap" id="faq">
+      <h2>Questions</h2>
+      <div>
+        <details>
+          <summary>Is the app available in English?</summary>
+          <p>
+            Not yet. The interface and built-in prompts are in Chinese, so answers normally come back
+            in Chinese. To ask for English, enter “Answer in English.” under
+            <span lang="zh-CN">附加 Prompt 指令</span> (extra instructions) in the settings. The
+            <a href="https://github.com/fengfansjtu/SSolver/blob/main/README.en.md">English guide</a>
+            gives the Chinese label of every button it mentions.
+          </p>
+        </details>
+        <details>
+          <summary>Where do my screenshots go?</summary>
+          <p>
+            Only to the model backend you choose in the settings. With Ollama or vLLM on your own
+            computer, they never leave it. Temporary files written along the way are deleted after use.
+          </p>
+        </details>
+        <details>
+          <summary>Is it really free?</summary>
+          <p>
+            Yes, for personal study, research and hobby projects, and for schools, charities, public
+            research organisations and government institutions. Using it in a business, including
+            internally, or building it into a paid product or service requires a commercial license:
+            <a href="https://github.com/fengfansjtu/SSolver/issues/new">open an issue to ask for one</a>.
+            Your model provider may charge you separately.
+          </p>
+        </details>
+        <details>
+          <summary>Does the overlay cover the problem in the screenshot?</summary>
+          <p>
+            No. On Windows the overlay is left out of screenshots and screen recordings by default,
+            which you can turn off in the settings. On Linux it hides for a moment during the capture.
+          </p>
+        </details>
+        <details>
+          <summary>Can I use it in an exam or interview?</summary>
+          <p>
+            Please do not use it in exams, contests or interviews that forbid outside help. SSolver is
+            meant for practice, review and making sense of problems. Models also make mistakes, so
+            check the reference code yourself.
+          </p>
+        </details>
+        <details>
+          <summary>Click-through is on and I cannot click the overlay. What now?</summary>
+          <p>Press Alt+Shift+T again, or turn it off in the tray icon’s right-click menu.</p>
+        </details>
+        <details>
+          <summary>Is there a macOS version?</summary>
+          <p>Not at the moment. There are packages for Windows and Linux only.</p>
+        </details>
+      </div>
+    </section>
+
+    <footer>
+      <div class="wrap">
+        <p>
+          © 2026 fengfansjtu. The source is public under
+          <a href="https://github.com/fengfansjtu/SSolver/blob/main/LICENSE.md"
+            >PolyForm Noncommercial 1.0.0</a
+          >. No commercial use without permission.
+        </p>
+        <p>
+          <a href="https://github.com/fengfansjtu/SSolver/blob/main/README.en.md">Guide</a>
+          <a href="https://github.com/fengfansjtu/SSolver/releases">Releases</a>
+          <a href="https://github.com/fengfansjtu/SSolver/issues">Report a problem</a>
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

@@ -11,6 +11,9 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
+    "site:dev": "vite site",
+    "site:build": "tsc -p site && vite build site",
+    "site:preview": "vite preview site",
     "test": "node --experimental-strip-types --no-warnings --test src/**/*.test.ts"
   },
   "dependencies": {

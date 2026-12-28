@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SSolver：按一下快捷键，AI 讲题</title>
+    <meta
+      name="description"
+      content="SSolver 是 Windows 和 Linux 上的置顶识题浮窗。按下快捷键截取屏幕上的题目，由你选择的视觉大模型讲解思路、分析复杂度并给出参考代码。非商业用途免费。"
+    />
+    <meta property="og:title" content="SSolver：按一下快捷键，AI 讲题" />
+    <meta property="og:description" content="Windows 和 Linux 上的置顶识题浮窗。" />
+    <meta property="og:type" content="website" />
+    <link rel="canonical" href="https://ssolver.cc.cd/" />
+    <link rel="alternate" hreflang="zh-CN" href="https://ssolver.cc.cd/" />
+    <link rel="alternate" hreflang="en" href="https://ssolver.cc.cd/en/" />
+    <meta name="theme-color" content="#3569dc" />
+    <link rel="icon" type="image/png" href="../src-tauri/icons/128x128.png" />
+    <link rel="stylesheet" href="./site.css" />
+    <script type="module" src="./site.ts"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">跳到正文</a>
+
+    <div class="field">
+      <header class="top wrap">
+        <a class="brand" href="#main">
+          <img src="../src-tauri/icons/128x128.png" alt="" width="36" height="36" />
+          SSolver
+        </a>
+        <nav aria-label="主导航">
+          <a class="nav-section" href="#models">模型</a>
+          <a class="nav-section" href="#download">下载</a>
+          <a class="nav-section" href="#faq">常见问题</a>
+          <a href="https://github.com/fengfansjtu/SSolver">GitHub</a>
+          <a href="./en/" hreflang="en" lang="en">English</a>
+        </nav>
+      </header>
+
+      <main id="main">
+        <section class="hero wrap">
+          <div class="pitch">
+            <h1>按一下，<br />AI 讲题</h1>
+            <p class="lead">
+              SSolver 是浮在桌面上的识题助手。它截下屏幕上的题目，讲清思路，再给出参考代码。
+            </p>
+
+            <button class="combo combo-main" type="button" data-action="solve">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">S</kbd>
+              <span class="visually-hidden">在演示里截屏解题</span>
+            </button>
+            <p class="hint">
+              <span class="with-keyboard">现在就按这三个键，演示浮窗会真的解一题。</span>
+              <span class="without-keyboard">点一下这组按键，看演示浮窗解一题。</span>
+            </p>
+
+            <div class="cta">
+              <a class="button" id="cta" href="#download">下载 SSolver</a>
+              <span>Windows 10/11 和 Linux，非商业用途免费</span>
+            </div>
+          </div>
+
+          <figure class="demo">
+            <div class="screen" id="screen">
+              <div class="menubar">
+                <span>每日一题</span>
+                <button type="button" id="tray" data-action="toggle" title="显示 / 隐藏浮窗">
+                  <img src="../src-tauri/icons/32x32.png" alt="托盘图标：显示或隐藏浮窗" width="18" height="18" />
+                </button>
+              </div>
+              <!-- Scrollable, hence focusable. -->
+              <article class="problem" id="problem" tabindex="0" aria-label="示例题目">
+                <div class="problem-first">
+                  <h2>最长稳定区段</h2>
+                  <p>
+                    传感器按时间顺序记录了 <i>n</i> 个读数，第 <i>i</i> 个读数的编号是
+                    <i>a<sub>i</sub></i>。
+                  </p>
+                  <p>找出最长的一段连续读数，使其中不同的编号不超过 <i>k</i> 种，输出这一段的长度。</p>
+                  <h3>输入</h3>
+                  <p>第一行两个整数 <i>n</i> 和 <i>k</i>，第二行 <i>n</i> 个整数 <i>a<sub>i</sub></i>。</p>
+                  <h3>输出</h3>
+                  <p>一个整数，即最长区段的长度。</p>
+                  <p class="continues">数据范围和样例在下一屏 ↓</p>
+                </div>
+                <div class="problem-second">
+                  <h3>数据范围</h3>
+                  <p>1 ≤ <i>k</i> ≤ <i>n</i> ≤ 2×10<sup>5</sup><br />1 ≤ <i>a<sub>i</sub></i> ≤ 10<sup>9</sup></p>
+                  <h3>样例输入</h3>
+                  <pre>7 2
+1 2 1 3 3 1 2</pre>
+                  <h3>样例输出</h3>
+                  <pre>4</pre>
+                  <p>最长的一段是 1 3 3 1。</p>
+                </div>
+              </article>
+              <iframe id="overlay" data-src="./overlay.html" title="SSolver 演示浮窗" hidden></iframe>
+              <div class="shutter" id="shutter" aria-hidden="true"></div>
+            </div>
+            <figcaption>
+              浮窗是 SSolver 的真实界面，可以拖动、切换语言、调透明度。回答是预先写好的，没有调用模型。
+            </figcaption>
+          </figure>
+        </section>
+
+        <section class="more wrap" aria-label="更多快捷键">
+          <div>
+            <button class="combo" type="button" data-action="append">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">A</kbd>
+              <span class="visually-hidden">在演示里追加截图</span>
+            </button>
+            <h2>题目一屏放不下</h2>
+            <p>往下滚一屏再按，新截图会并入这道题，连同前面的一起重新分析。</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="ask">
+              <kbd class="hot">Enter</kbd>
+              <span class="visually-hidden">在演示里追问一句</span>
+            </button>
+            <h2>还有没看懂的</h2>
+            <p>在底部接着问，它记得截图和前面的回答。也可以直接输入一道文字题。</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="click-through">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">T</kbd>
+              <span class="visually-hidden">在演示里开关鼠标穿透</span>
+            </button>
+            <h2>浮窗挡住了鼠标</h2>
+            <p>开启穿透，点击和滚轮直接落到下面的窗口。再按一次恢复。</p>
+          </div>
+          <div>
+            <button class="combo" type="button" data-action="toggle">
+              <kbd>Alt</kbd><kbd>Shift</kbd><kbd class="hot">H</kbd>
+              <span class="visually-hidden">在演示里显示或隐藏浮窗</span>
+            </button>
+            <h2>暂时用不上</h2>
+            <p>收起浮窗，任务栏里也不占位置。再按一次，或点托盘图标叫回来。</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <section class="answer wrap">
+      <div class="answer-intro">
+        <h2>先看懂题，<br />再看代码</h2>
+        <p>
+          每次回答都按固定的顺序写，读到哪一段够用了，就可以停下来自己做。
+        </p>
+        <p>
+          参考代码默认用 C++，可以换成 Python、Java、Go、Rust 或 TypeScript，换完会重新生成。
+        </p>
+      </div>
+      <div class="outline">
+        <h3>编程题</h3>
+        <ol>
+          <li><b>题目理解与关键约束</b>题意、输入输出和数据范围，截图里看不清或缺少的也会指出来。</li>
+          <li><b>解题思路</b>分步说明算法为什么对，点出常见的坑和边界情况。</li>
+          <li><b>复杂度分析</b>时间和空间各是多少。</li>
+          <li><b>参考代码</b>能通过本题数据范围的直接写法，带关键注释，一键复制。</li>
+        </ol>
+        <h3>选择、判断、填空和概念题</h3>
+        <ol>
+          <li><b>答案</b>直接给结论。</li>
+          <li><b>解析</b>为什么选它，其他选项错在哪里。</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="models" id="models">
+      <div class="wrap">
+        <h2>模型由你选</h2>
+        <p class="section-lead">
+          SSolver 不提供模型，也没有自己的服务器。填一个 API，或者复用电脑上已经登录的命令行工具。
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">后端</th>
+              <th scope="col">你需要准备</th>
+              <th scope="col">说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">OpenAI 兼容 API</th>
+              <td>接口地址、模型名和 API Key</td>
+              <td>OpenAI、Gemini、OpenRouter、中转服务都可以。用本机的 Ollama 或 vLLM 时可以不填 Key。</td>
+            </tr>
+            <tr>
+              <th scope="row">Claude Code CLI</th>
+              <td>已登录的 <code>claude</code></td>
+              <td>只开放读取截图的工具，不能执行命令或修改文件。</td>
+            </tr>
+            <tr>
+              <th scope="row">Codex CLI</th>
+              <td>已登录的 <code>codex</code></td>
+              <td>在只读沙箱里读取截图，不保存会话记录。</td>
+            </tr>
+            <tr>
+              <th scope="row">Antigravity CLI</th>
+              <td>已登录的 <code>agy</code></td>
+              <td>使用你账号里的 Gemini 模型额度。</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="note">三个命令行后端都不需要 API Key，可用的模型会直接列在设置的下拉框里。</p>
+      </div>
+    </section>
+
+    <section class="download" id="download">
+      <div class="wrap">
+        <h2>下载 SSolver<span id="version"></span></h2>
+        <div class="platforms">
+          <div>
+            <h3>Windows 10/11</h3>
+            <ul>
+              <li>
+                <a data-asset="-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>安装程序 .exe</b><span>一般选这个</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>安装包 .msi</b><span>用 Windows Installer 安装</span></a
+                >
+              </li>
+            </ul>
+          </div>
+          <div>
+            <h3>Linux</h3>
+            <ul>
+              <li>
+                <a data-asset=".deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.deb</b><span>Ubuntu、Debian</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.rpm</b><span>Fedora、openSUSE</span></a
+                >
+              </li>
+              <li>
+                <a data-asset=".AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                  ><b>.AppImage</b><span>其他发行版</span></a
+                >
+              </li>
+            </ul>
+          </div>
+        </div>
+        <p class="download-note">
+          安装包均为 64 位（x86-64）。装好后先在「设置」里选模型后端，再打开一道题按
+          <span class="nowrap">Alt+Shift+S</span>。有新版本时浮窗会提示，点一下就能更新。
+        </p>
+
+        <div class="wayland">
+          <div>
+            <h3>用 Wayland 的话，多做两步</h3>
+            <p>
+              Wayland 不允许程序自己注册全局快捷键。请在系统的快捷键设置里绑定这条命令。带令牌的完整版本在
+              SSolver「设置」面板的底部，复制即可。
+            </p>
+            <p>
+              另外需要一个截屏工具：GNOME 用 <code>gnome-screenshot</code>，KDE 用
+              <code>spectacle</code>，Hyprland 和 Sway 用 <code>grim</code>。
+            </p>
+          </div>
+          <pre tabindex="0" aria-label="解题命令"><code># 全屏解题
+curl -s "http://127.0.0.1:18765/solve?token=<span>你的令牌</span>"</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="faq wrap" id="faq">
+      <h2>常见问题</h2>
+      <div>
+        <details>
+          <summary>截图会发到哪里？</summary>
+          <p>
+            只发给你在设置里选的模型后端。用本机的 Ollama 或 vLLM 时，截图不会离开你的电脑。处理截图时如果要写临时文件，用完就会删除。
+          </p>
+        </details>
+        <details>
+          <summary>真的免费吗？</summary>
+          <p>
+            个人学习、研究和兴趣项目，以及学校、公益组织、公共研究机构和政府机构，都可以免费使用。在公司业务里使用（包括内部使用），或集成到收费的产品和服务中，需要<a
+              href="https://github.com/fengfansjtu/SSolver/issues/new"
+              >提交 Issue 购买商业授权</a
+            >。模型的费用由你选的服务商收取。
+          </p>
+        </details>
+        <details>
+          <summary>浮窗会挡住题目，影响截图吗？</summary>
+          <p>
+            不会。Windows 上浮窗默认不出现在截图和录屏里，可以在设置中关闭。Linux 上会在截图的瞬间自动隐藏，截完再回来。
+          </p>
+        </details>
+        <details>
+          <summary>可以在考试或面试里用吗？</summary>
+          <p>
+            请不要在禁止外部辅助的考试、竞赛或面试中使用。SSolver 是给练习、复盘和读懂题目准备的。模型也会答错，参考代码请自己验证。
+          </p>
+        </details>
+        <details>
+          <summary>开了鼠标穿透，点不到浮窗怎么办？</summary>
+          <p>再按一次 Alt+Shift+T，或者在托盘图标的右键菜单里关闭。</p>
+        </details>
+        <details>
+          <summary>有 macOS 版或英文界面吗？</summary>
+          <p>
+            目前都没有。安装包只有 Windows 和 Linux 版，界面和内置提示词是中文。
+          </p>
+        </details>
+      </div>
+    </section>
+
+    <footer>
+      <div class="wrap">
+        <p>
+          © 2026 fengfansjtu。源码公开，按
+          <a href="https://github.com/fengfansjtu/SSolver/blob/main/LICENSE.md"
+            >PolyForm Noncommercial 1.0.0</a
+          >
+          授权，未经授权不得商用。
+        </p>
+        <p>
+          <a href="https://github.com/fengfansjtu/SSolver#readme">使用说明</a>
+          <a href="https://github.com/fengfansjtu/SSolver/releases">更新记录</a>
+          <a href="https://github.com/fengfansjtu/SSolver/issues">反馈问题</a>
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>
