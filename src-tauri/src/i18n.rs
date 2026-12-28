@@ -173,7 +173,8 @@ mod tests {
             if path.extension() != Some("rs".as_ref()) {
                 continue;
             }
-            let source = std::fs::read_to_string(&path).unwrap();
+            // Git may check the files out with the line endings of Windows.
+            let source = std::fs::read_to_string(&path).unwrap().replace('\r', "");
             let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
             let code = code.split("\n#[cfg(all(test").next().unwrap();
             let mut rest = code;
