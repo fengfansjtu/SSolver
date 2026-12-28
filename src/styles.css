@@ -616,7 +616,18 @@ kbd {
 
 /* Inline and display math (KaTeX) */
 .markdown-body {
+  margin: 0 -14px;
+  padding: 0 14px;
   overflow-x: auto;
+}
+
+.markdown-body::-webkit-scrollbar {
+  height: 7px;
+}
+
+.markdown-body::-webkit-scrollbar-thumb {
+  background: #2c3545;
+  border-radius: 4px;
 }
 
 .markdown-body .katex {

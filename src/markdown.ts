@@ -114,6 +114,9 @@ const createRenderer = (t: Messages): RendererObject => ({
     const label = (text || href || "").trim();
     return `<span class="md-image-placeholder">${escapeHtml(t.image(label))}</span>`;
   },
+  checkbox({ checked }: Tokens.Checkbox): string {
+    return checked ? "☑" : "☐";
+  },
 });
 
 interface MathToken extends Tokens.Generic {
@@ -141,14 +144,12 @@ const KATEX_OPTIONS = {
   errorColor: "var(--text-muted)",
 };
 
-function renderMath(tex: string, displayMode: boolean, raw: string): string {
-  if (tex.length > MAX_MATH_LENGTH || MACRO_DEF_RE.test(tex)) {
-    return displayMode ? `<p>${escapeHtml(raw.trim())}</p>` : escapeHtml(raw);
-  }
+function renderMath(tex: string, displayMode: boolean): string | null {
+  if (tex.length > MAX_MATH_LENGTH || MACRO_DEF_RE.test(tex)) return null;
   try {
     return katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode });
   } catch {
-    return displayMode ? `<p>${escapeHtml(raw.trim())}</p>` : escapeHtml(raw);
+    return null;
   }
 }
 
@@ -202,7 +203,8 @@ const blockMathExtension: TokenizerAndRendererExtension = {
   },
   renderer(token) {
     const math = token as MathToken;
-    return `${renderMath(math.text, true, math.raw)}\n`;
+    const rendered = renderMath(math.text, true);
+    return rendered ? `${rendered}\n` : `<p>${escapeHtml(math.raw.trim())}</p>\n`;
   },
 };
 
@@ -310,19 +312,41 @@ const inlineMathExtension: TokenizerAndRendererExtension = {
   },
   renderer(token) {
     const math = token as MathToken;
-    return renderMath(math.text, math.displayMode, math.raw);
+    return renderMath(math.text, math.displayMode) ?? escapeHtml(math.raw);
   },
 };
+
+/** Caches `maskMath` results per `maskedSrc` during a single `renderMarkdown` call so repeated
+ *  `*`/`_` delimiters in one paragraph do not trigger O(n^2) rescans. */
+const maskCache = new Map<string, { src: string; masked: string }>();
 
 function createMarked(language: UiLanguage): Marked {
   const marked = new Marked({ gfm: true, breaks: true });
   marked.use({
     renderer: createRenderer(MESSAGES[language]),
+    // Loose list items hold inline-lexed `text` tokens that marked's parser renders once into HTML
+    // and then passes through `text()` again with `escaped: true`. Our `text()` intentionally
+    // ignores `escaped` to prevent HTML injection, so promote them to paragraphs before rendering.
+    walkTokens(token) {
+      if (token.type !== "list_item" || !token.loose) return;
+      for (const child of token.tokens ?? []) {
+        if (child.type === "text" && "tokens" in child && child.tokens) {
+          child.type = "paragraph";
+        }
+      }
+    },
     tokenizer: {
       emStrong(src, maskedSrc, prevChar) {
         if (src[0] !== "*" && src[0] !== "_") return undefined;
-        const tail = maskedSrc.slice(maskedSrc.length - src.length);
-        return Tokenizer.prototype.emStrong.call(this, src, maskMath(src, tail), prevChar);
+        let cached = maskCache.get(maskedSrc);
+        if (!cached || !cached.src.endsWith(src)) {
+          if (maskCache.size >= 16) maskCache.clear();
+          const tail = maskedSrc.slice(maskedSrc.length - src.length);
+          cached = { src, masked: maskMath(src, tail) };
+          maskCache.set(maskedSrc, cached);
+        }
+        const masked = cached.masked.slice(cached.masked.length - src.length);
+        return Tokenizer.prototype.emStrong.call(this, src, masked, prevChar);
       },
     },
     extensions: [blockMathExtension, inlineMathExtension],
@@ -385,5 +409,7 @@ export function renderMarkdown(
     return marked.parse(markdownText) as string;
   } catch {
     return `<p>${escapeHtml(markdownText).replace(/\n/g, "<br>")}</p>`;
+  } finally {
+    maskCache.clear();
   }
 }

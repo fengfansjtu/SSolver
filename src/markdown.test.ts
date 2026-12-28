@@ -163,11 +163,17 @@ test("unclosed streaming math and adversarial LaTeX stay safe", () => {
   const newCmd = renderMarkdown("$$\\newcommand{\\x}{1}\\x$$");
   assert.ok(!newCmd.includes("katex"), newCmd);
 
+  // Inline display-math fallback inside a paragraph must not produce nested <p> tags.
+  const inlineMacro = renderMarkdown("前文 $$\\def\\a{1}\\a$$ 后文");
+  assert.ok(!inlineMacro.includes("katex"), inlineMacro);
+  assert.equal(inlineMacro.match(/<p>/g)?.length, 1, inlineMacro);
+
   const tooLong = renderMarkdown(`$${"x+".repeat(1005)}1$$`);
   assert.ok(!tooLong.includes("katex"), tooLong);
 
-  // Deeply nested math or markdown must never throw out of renderMarkdown.
+  // Deeply nested math (including < 2000 chars that hits renderMath's own catch) or markdown must never throw.
   for (const deep of [
+    `$${"{".repeat(1999)}$`,
     `$${"{".repeat(5000)}${"}".repeat(5000)}$`,
     `$${"\\sqrt{".repeat(1000)}x${"}".repeat(1000)}$`,
     `$${"\\frac{1}{".repeat(1000)}x${"}".repeat(1000)}$`,
@@ -176,4 +182,44 @@ test("unclosed streaming math and adversarial LaTeX stay safe", () => {
     const out = renderMarkdown(deep);
     assert.ok(out.length > 0);
   }
+});
+
+test("loose lists and task lists render formatting and formulas without escaping HTML or opening XSS", () => {
+  const spaced = renderMarkdown([
+    "1. **a** 与 `c`，复杂度 $O(n)$",
+    "",
+    "2. 含代码块：",
+    "",
+    "   ```cpp",
+    "   int x = 1;",
+    "   ```",
+    "",
+    "3. 恶意内容 <img src=x onerror=alert(1)> <script>alert(1)</script>",
+  ].join("\n"));
+  assert.ok(spaced.includes("<strong>a</strong>"), spaced);
+  assert.ok(spaced.includes("<code>c</code>"), spaced);
+  assert.ok(spaced.includes('class="katex"'), spaced);
+  assert.ok(spaced.includes('language-cpp'), spaced);
+  assert.ok(!spaced.includes("&lt;strong&gt;"), spaced);
+  assert.ok(!spaced.includes("&lt;span class=&quot;katex&quot;"), spaced);
+  assert.ok(!spaced.includes("<img"), spaced);
+  assert.ok(!spaced.includes("<script"), spaced);
+  assert.ok(spaced.includes("&lt;img"), spaced);
+
+  const tasks = renderMarkdown("- [x] 已完成 $O(1)$\n\n- [ ] 待处理 <img src=x onerror=alert(1)>");
+  assert.ok(tasks.includes("☑"), tasks);
+  assert.ok(tasks.includes("☐"), tasks);
+  assert.ok(tasks.includes('class="katex"'), tasks);
+  assert.ok(!tasks.includes("&lt;input"), tasks);
+  assert.ok(!tasks.includes("<img"), tasks);
+});
+
+test("repeated emphasis markers with unclosed math stay fast", () => {
+  const start = performance.now();
+  const out1 = renderMarkdown("*a \\(b ".repeat(1000));
+  const out2 = renderMarkdown("**foo *bar* $a$** ".repeat(1000));
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 2000, `maskMath cache regression: ${elapsed.toFixed(1)}ms`);
+  assert.ok(out1.length > 0);
+  assert.ok(out2.includes('class="katex"'));
 });
