@@ -27,6 +27,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       # Without these, everyone who installs this version could never update from within the app.
       - name: Check the update signing key
@@ -75,6 +78,11 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Generate release notes
+        id: notes
+        shell: bash
+        run: node .github/scripts/release-notes.mjs
+
       - name: Build and publish bundles
         uses: tauri-apps/tauri-action@v0
         env:
@@ -85,11 +93,32 @@ jobs:
           args: --config src-tauri/tauri.release.conf.json
           tagName: v__VERSION__
           releaseName: "SSolver v__VERSION__"
-          releaseBody: |
-            SSolver 构建产物：
-            - Linux：`.deb` / `.rpm` / `.AppImage`
-            - Windows：`.msi` / `-setup.exe`
-
-            Wayland 下请在「设置」面板底部复制带访问令牌的 curl 命令绑定系统快捷键。
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
+
+  # Signatures are already embedded inside latest.json; strip standalone .sig attachments once
+  # both platform builds have finished so the Release page stays clean.
+  finalize:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate release notes
+        id: notes
+        shell: bash
+        run: node .github/scripts/release-notes.mjs
+
+      - name: Clean .sig assets and sync release notes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY: ${{ steps.notes.outputs.body }}
+        run: node .github/scripts/finalize-release.mjs
