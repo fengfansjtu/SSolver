@@ -36,8 +36,10 @@
           <a href="./en/" hreflang="en" lang="en">English</a>
         </nav>
       </header>
+    </div>
 
-      <main id="main">
+    <main id="main">
+      <div class="field">
         <section class="hero wrap">
           <div class="pitch">
             <h1>按一下，<br />AI 讲题</h1>
@@ -50,13 +52,13 @@
               <span class="visually-hidden">在演示里截屏解题</span>
             </button>
             <p class="hint">
-              <span class="with-keyboard">现在就按这三个键，演示浮窗会真的解一题。</span>
+              <span class="with-keyboard">按下或点击这三个键，演示浮窗会真的解一题。</span>
               <span class="without-keyboard">点一下这组按键，看演示浮窗解一题。</span>
             </p>
 
             <div class="cta">
               <a class="button" id="cta" href="https://github.com/fengfansjtu/SSolver/releases/latest">下载 SSolver</a>
-              <span>Windows 10/11 和 Linux，非商业用途免费</span>
+              <span>Windows 10/11 和 Linux，非商业用途免费。<a class="nowrap" href="#download">其他安装包</a></span>
             </div>
           </div>
 
@@ -98,7 +100,7 @@
               <div class="shutter" id="shutter" aria-hidden="true"></div>
             </div>
             <figcaption>
-              浮窗是 SSolver 的真实界面，可以拖动、切换语言、调透明度。回答是预先写好的，没有调用模型。
+              浮窗是 SSolver 的真实界面，可以<span class="with-keyboard">拖动、</span>切换语言、调透明度。回答是预先写好的，没有调用模型。
             </figcaption>
           </figure>
         </section>
@@ -137,181 +139,181 @@
             <p>收起浮窗，任务栏里也不占位置。再按一次，或点托盘图标叫回来。</p>
           </div>
         </section>
-      </main>
-    </div>
-
-    <section class="answer wrap">
-      <div class="answer-intro">
-        <h2>先看懂题，<br />再看代码</h2>
-        <p>
-          每次回答都按固定的顺序写，读到哪一段够用了，就可以停下来自己做。
-        </p>
-        <p>
-          参考代码默认用 C++，可以换成 Python、Java、Go、Rust 或 TypeScript，换完会重新生成。
-        </p>
       </div>
-      <div class="outline">
-        <h3>编程题</h3>
-        <ol>
-          <li><b>题目理解与关键约束</b>题意、输入输出和数据范围，截图里看不清或缺少的也会指出来。</li>
-          <li><b>解题思路</b>分步说明算法为什么对，点出常见的坑和边界情况。</li>
-          <li><b>复杂度分析</b>时间和空间各是多少。</li>
-          <li><b>参考代码</b>能通过本题数据范围的直接写法，带关键注释，一键复制。</li>
-        </ol>
-        <h3>选择、判断、填空和概念题</h3>
-        <ol>
-          <li><b>答案</b>直接给结论。</li>
-          <li><b>解析</b>为什么选它，其他选项错在哪里。</li>
-        </ol>
-      </div>
-    </section>
 
-    <section class="models" id="models">
-      <div class="wrap">
-        <h2>模型由你选</h2>
-        <p class="section-lead">
-          SSolver 不提供模型，也没有自己的服务器。填一个 API，或者复用电脑上已经登录的命令行工具。
-        </p>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">后端</th>
-              <th scope="col">你需要准备</th>
-              <th scope="col">说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th scope="row">OpenAI 兼容 API</th>
-              <td>接口地址、模型名和 API Key</td>
-              <td>OpenAI、Gemini、OpenRouter、中转服务都可以。用本机的 Ollama 或 vLLM 时可以不填 Key。</td>
-            </tr>
-            <tr>
-              <th scope="row">Claude Code CLI</th>
-              <td>已登录的 <code>claude</code></td>
-              <td>只开放读取截图的工具，不能执行命令或修改文件。</td>
-            </tr>
-            <tr>
-              <th scope="row">Codex CLI</th>
-              <td>已登录的 <code>codex</code></td>
-              <td>在只读沙箱里读取截图，不保存会话记录。</td>
-            </tr>
-            <tr>
-              <th scope="row">Antigravity CLI</th>
-              <td>已登录的 <code>agy</code></td>
-              <td>使用你账号里的 Gemini 模型额度。</td>
-            </tr>
-          </tbody>
-        </table>
-        <p class="note">三个命令行后端都不需要 API Key，可用的模型会直接列在设置的下拉框里。</p>
-      </div>
-    </section>
-
-    <section class="download" id="download">
-      <div class="wrap">
-        <h2>下载 SSolver<span id="version"></span></h2>
-        <div class="platforms">
-          <div>
-            <h3>Windows 10/11</h3>
-            <ul>
-              <li>
-                <a data-asset="SSolver_{version}_x64-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>安装程序 .exe</b><span>一般选这个</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver_{version}_x64_en-US.msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>安装包 .msi</b><span>用 Windows Installer 安装</span></a
-                >
-              </li>
-            </ul>
-          </div>
-          <div>
-            <h3>Linux</h3>
-            <ul>
-              <li>
-                <a data-asset="SSolver_{version}_amd64.deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.deb</b><span>Ubuntu、Debian</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver-{version}-1.x86_64.rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.rpm</b><span>Fedora、openSUSE</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver_{version}_amd64.AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.AppImage</b><span>其他发行版</span></a
-                >
-              </li>
-            </ul>
-          </div>
+      <section class="answer wrap">
+        <div class="answer-intro">
+          <h2>先看懂题，<br />再看代码</h2>
+          <p>
+            每次回答都按固定的顺序写，读到哪一段够用了，就可以停下来自己做。
+          </p>
+          <p>
+            参考代码默认用 C++，可以换成 Python、Java、Go、Rust 或 TypeScript，换完会重新生成。
+          </p>
         </div>
-        <p class="download-note">
-          安装包均为 64 位（x86-64）。装好后先在「设置」里选模型后端，再打开一道题按
-          <span class="nowrap">Alt+Shift+S</span>。有新版本时浮窗会提示，点一下就能更新。
-        </p>
+        <div class="outline">
+          <h3>编程题</h3>
+          <ol>
+            <li><b>题目理解与关键约束</b>题意、输入输出和数据范围，截图里看不清或缺少的也会指出来。</li>
+            <li><b>解题思路</b>分步说明算法为什么对，点出常见的坑和边界情况。</li>
+            <li><b>复杂度分析</b>时间和空间各是多少。</li>
+            <li><b>参考代码</b>能通过本题数据范围的直接写法，带关键注释，一键复制。</li>
+          </ol>
+          <h3>选择、判断、填空和概念题</h3>
+          <ol>
+            <li><b>答案</b>直接给结论。</li>
+            <li><b>解析</b>为什么选它，其他选项错在哪里。</li>
+          </ol>
+        </div>
+      </section>
 
-        <div class="wayland">
-          <div>
-            <h3>用 Wayland 的话，多做两步</h3>
-            <p>
-              Wayland 不允许程序自己注册全局快捷键。请在系统的快捷键设置里绑定这条命令。带令牌的完整版本在
-              SSolver「设置」面板的底部，复制即可。
-            </p>
-            <p>
-              另外需要一个截屏工具：GNOME 用 <code>gnome-screenshot</code>，KDE 用
-              <code>spectacle</code>，Hyprland 和 Sway 用 <code>grim</code>。
-            </p>
+      <section class="models" id="models">
+        <div class="wrap">
+          <h2>模型由你选</h2>
+          <p class="section-lead">
+            SSolver 不提供模型，也没有自己的服务器。填一个 API，或者复用电脑上已经登录的命令行工具。
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">后端</th>
+                <th scope="col">你需要准备</th>
+                <th scope="col">说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">OpenAI 兼容 API</th>
+                <td data-label="需要：">接口地址、模型名和 API Key</td>
+                <td>OpenAI、Gemini、OpenRouter、中转服务都可以。用本机的 Ollama 或 vLLM 时可以不填 Key。</td>
+              </tr>
+              <tr>
+                <th scope="row">Claude Code CLI</th>
+                <td data-label="需要：">已登录的 <code>claude</code></td>
+                <td>只开放读取截图的工具，不能执行命令或修改文件。</td>
+              </tr>
+              <tr>
+                <th scope="row">Codex CLI</th>
+                <td data-label="需要：">已登录的 <code>codex</code></td>
+                <td>在只读沙箱里读取截图，不保存会话记录。</td>
+              </tr>
+              <tr>
+                <th scope="row">Antigravity CLI</th>
+                <td data-label="需要：">已登录的 <code>agy</code></td>
+                <td>使用你账号里的 Gemini 模型额度。</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="note">三个命令行后端都不需要 API Key，可用的模型会直接列在设置的下拉框里。</p>
+        </div>
+      </section>
+
+      <section class="download" id="download">
+        <div class="wrap">
+          <h2>下载 SSolver <span id="version"></span></h2>
+          <div class="platforms">
+            <div>
+              <h3>Windows 10/11</h3>
+              <ul>
+                <li>
+                  <a data-asset="SSolver_{version}_x64-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>安装程序 .exe</b><span>一般选这个</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver_{version}_x64_en-US.msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>安装包 .msi</b><span>用 Windows Installer 安装</span></a
+                  >
+                </li>
+              </ul>
+            </div>
+            <div>
+              <h3>Linux</h3>
+              <ul>
+                <li>
+                  <a data-asset="SSolver_{version}_amd64.deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.deb</b><span>Ubuntu、Debian</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver-{version}-1.x86_64.rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.rpm</b><span>Fedora、openSUSE</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver_{version}_amd64.AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.AppImage</b><span>其他发行版</span></a
+                  >
+                </li>
+              </ul>
+            </div>
           </div>
-          <pre tabindex="0" aria-label="解题命令"><code># 全屏解题
+          <p class="download-note">
+            安装包均为 64 位（x86-64）。装好后先在「设置」里选模型后端，再打开一道题按
+            <span class="nowrap">Alt+Shift+S</span>。有新版本时浮窗会提示，点一下就能更新。
+          </p>
+
+          <div class="wayland">
+            <div>
+              <h3>用 Wayland 的话，多做两步</h3>
+              <p>
+                Wayland 不允许程序自己注册全局快捷键。请在系统的快捷键设置里绑定这条命令。带令牌的完整版本在
+                SSolver「设置」面板的底部，复制即可。
+              </p>
+              <p>
+                另外需要一个截屏工具：GNOME 用 <code>gnome-screenshot</code>，KDE 用
+                <code>spectacle</code>，Hyprland 和 Sway 用 <code>grim</code>。
+              </p>
+            </div>
+            <pre tabindex="0" aria-label="解题命令"><code># 全屏解题
 curl -s "http://127.0.0.1:18765/solve?token=<span>你的令牌</span>"</code></pre>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="faq wrap" id="faq">
-      <h2>常见问题</h2>
-      <div>
-        <details>
-          <summary>截图会发到哪里？</summary>
-          <p>
-            只发给你在设置里选的模型后端。用本机的 Ollama 或 vLLM 时，截图不会离开你的电脑。处理截图时如果要写临时文件，用完就会删除。
-          </p>
-        </details>
-        <details>
-          <summary>真的免费吗？</summary>
-          <p>
-            个人学习、研究和兴趣项目，以及学校、公益组织、公共研究机构和政府机构，都可以免费使用。在公司业务里使用（包括内部使用），或集成到收费的产品和服务中，需要<a
-              href="https://github.com/fengfansjtu/SSolver/issues/new"
-              >提交 Issue 购买商业授权</a
-            >。模型的费用由你选的服务商收取。
-          </p>
-        </details>
-        <details>
-          <summary>浮窗会挡住题目，影响截图吗？</summary>
-          <p>
-            不会。Windows 上浮窗默认不出现在截图和录屏里，可以在设置中关闭。Linux 上会在截图的瞬间自动隐藏，截完再回来。
-          </p>
-        </details>
-        <details>
-          <summary>可以在考试或面试里用吗？</summary>
-          <p>
-            请不要在禁止外部辅助的考试、竞赛或面试中使用。SSolver 是给练习、复盘和读懂题目准备的。模型也会答错，参考代码请自己验证。
-          </p>
-        </details>
-        <details>
-          <summary>开了鼠标穿透，点不到浮窗怎么办？</summary>
-          <p>再按一次 Alt+Shift+T，或者在托盘图标的右键菜单里关闭。</p>
-        </details>
-        <details>
-          <summary>有 macOS 版或英文界面吗？</summary>
-          <p>
-            目前都没有。安装包只有 Windows 和 Linux 版，界面和内置提示词是中文。
-          </p>
-        </details>
-      </div>
-    </section>
+      <section class="faq wrap" id="faq">
+        <h2>常见问题</h2>
+        <div>
+          <details>
+            <summary>截图会发到哪里？</summary>
+            <p>
+              只发给你在设置里选的模型后端。用本机的 Ollama 或 vLLM 时，截图不会离开你的电脑。处理截图时如果要写临时文件，用完就会删除。
+            </p>
+          </details>
+          <details>
+            <summary>真的免费吗？</summary>
+            <p>
+              个人学习、研究和兴趣项目，以及学校、公益组织、公共研究机构和政府机构，都可以免费使用。在公司业务里使用（包括内部使用），或集成到收费的产品和服务中，需要<a
+                href="https://github.com/fengfansjtu/SSolver/issues/new"
+                >提交 Issue 购买商业授权</a
+              >。模型的费用由你选的服务商收取。
+            </p>
+          </details>
+          <details>
+            <summary>浮窗会挡住题目，影响截图吗？</summary>
+            <p>
+              不会。Windows 上浮窗默认不出现在截图和录屏里，可以在设置中关闭。Linux 上会在截图的瞬间自动隐藏，截完再回来。
+            </p>
+          </details>
+          <details>
+            <summary>可以在考试或面试里用吗？</summary>
+            <p>
+              请不要在禁止外部辅助的考试、竞赛或面试中使用。SSolver 是给练习、复盘和读懂题目准备的。模型也会答错，参考代码请自己验证。
+            </p>
+          </details>
+          <details>
+            <summary>开了鼠标穿透，点不到浮窗怎么办？</summary>
+            <p>再按一次 Alt+Shift+T，或者在托盘图标的右键菜单里关闭。</p>
+          </details>
+          <details>
+            <summary>有 macOS 版或英文界面吗？</summary>
+            <p>
+              目前都没有。安装包只有 Windows 和 Linux 版，界面和内置提示词是中文。
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
 
     <footer>
       <div class="wrap">

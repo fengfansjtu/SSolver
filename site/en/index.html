@@ -36,8 +36,10 @@
           <a href="../" hreflang="zh-CN" lang="zh-CN">中文</a>
         </nav>
       </header>
+    </div>
 
-      <main id="main">
+    <main id="main">
+      <div class="field">
         <section class="hero wrap">
           <div class="pitch">
             <h1>One press,<br />AI explains</h1>
@@ -51,13 +53,13 @@
               <span class="visually-hidden">Capture and solve in the demo</span>
             </button>
             <p class="hint">
-              <span class="with-keyboard">Press these keys now and watch the demo solve one.</span>
+              <span class="with-keyboard">Press or click these keys to watch the demo solve one.</span>
               <span class="without-keyboard">Tap the keys and watch the demo solve one.</span>
             </p>
 
             <div class="cta">
               <a class="button" id="cta" href="https://github.com/fengfansjtu/SSolver/releases/latest">Download SSolver</a>
-              <span>Windows 10/11 and Linux, free for noncommercial use</span>
+              <span>Windows 10/11 and Linux, free for noncommercial use. <a class="nowrap" href="#download">Other packages</a></span>
             </div>
           </div>
 
@@ -101,8 +103,9 @@
               <div class="shutter" id="shutter" aria-hidden="true"></div>
             </div>
             <figcaption>
-              This is SSolver’s real interface, which is in Chinese only for now. Drag it, switch the
-              code language, change its opacity. The answers were written in advance; no model is called.
+              This is SSolver’s real interface, which is in Chinese only for now.
+              <span class="with-keyboard">Drag it, switch</span
+              ><span class="without-keyboard">Switch</span> the code language, change its opacity. The answers were written in advance; no model is called.
             </figcaption>
           </figure>
         </section>
@@ -114,7 +117,7 @@
               <span class="visually-hidden">Add a screenshot in the demo</span>
             </button>
             <h2>Longer than one screen</h2>
-            <p>Scroll down and press again. The new capture joins the same problem, and everything is analysed together.</p>
+            <p>Scroll down and press again. The new capture joins the same problem, and everything is analyzed together.</p>
           </div>
           <div>
             <button class="combo" type="button" data-action="ask">
@@ -141,200 +144,200 @@
             <p>Hide the overlay. It takes no space in the taskbar either. Press again or click the tray icon to bring it back.</p>
           </div>
         </section>
-      </main>
-    </div>
-
-    <section class="answer wrap">
-      <div class="answer-intro">
-        <h2>Understand first, code second</h2>
-        <p>
-          Every answer follows the same order. Stop reading as soon as you know enough to finish the
-          problem yourself.
-        </p>
-        <p>
-          Reference code is in C++ by default. Switch to Python, Java, Go, Rust or TypeScript and it
-          is generated again.
-        </p>
       </div>
-      <div class="outline">
-        <h3>Programming problems</h3>
-        <ol>
-          <li><b>The problem and its key constraints</b>What is asked, the input, output and limits, and anything the screenshot leaves out or shows unclearly.</li>
-          <li><b>Approach</b>Why the algorithm is right, step by step, with common pitfalls and edge cases.</li>
-          <li><b>Complexity</b>Time and space.</li>
-          <li><b>Reference code</b>The most direct solution that fits the limits, with comments on the key steps. One click copies it.</li>
-        </ol>
-        <h3>Multiple choice, true or false, fill-in and concept questions</h3>
-        <ol>
-          <li><b>Answer</b>The conclusion, stated directly.</li>
-          <li><b>Explanation</b>Why it is right, and what is wrong with the other options.</li>
-        </ol>
-      </div>
-    </section>
 
-    <section class="models" id="models">
-      <div class="wrap">
-        <h2>Bring your own model</h2>
-        <p class="section-lead">
-          SSolver does not come with a model and has no servers of its own. Enter an API, or use a
-          command-line tool you are already logged in to.
-        </p>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Backend</th>
-              <th scope="col">What you need</th>
-              <th scope="col">Notes</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th scope="row">OpenAI-compatible API</th>
-              <td>Base URL, model name and API key</td>
-              <td>Works with OpenAI, Gemini, OpenRouter and relays. Ollama or vLLM on your own computer needs no key.</td>
-            </tr>
-            <tr>
-              <th scope="row">Claude Code CLI</th>
-              <td><code>claude</code>, logged in</td>
-              <td>Can only read the screenshots. It cannot run commands or change files.</td>
-            </tr>
-            <tr>
-              <th scope="row">Codex CLI</th>
-              <td><code>codex</code>, logged in</td>
-              <td>Reads the screenshots in a read-only sandbox and saves no session.</td>
-            </tr>
-            <tr>
-              <th scope="row">Antigravity CLI</th>
-              <td><code>agy</code>, logged in</td>
-              <td>Uses the Gemini quota of your account.</td>
-            </tr>
-          </tbody>
-        </table>
-        <p class="note">The three command-line backends need no API key. Their available models are listed in the settings.</p>
-      </div>
-    </section>
-
-    <section class="download" id="download">
-      <div class="wrap">
-        <h2>Download SSolver<span id="version"></span></h2>
-        <div class="platforms">
-          <div>
-            <h3>Windows 10/11</h3>
-            <ul>
-              <li>
-                <a data-asset="SSolver_{version}_x64-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>Installer .exe</b><span>Best for most people</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver_{version}_x64_en-US.msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>Package .msi</b><span>For Windows Installer</span></a
-                >
-              </li>
-            </ul>
-          </div>
-          <div>
-            <h3>Linux</h3>
-            <ul>
-              <li>
-                <a data-asset="SSolver_{version}_amd64.deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.deb</b><span>Ubuntu, Debian</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver-{version}-1.x86_64.rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.rpm</b><span>Fedora, openSUSE</span></a
-                >
-              </li>
-              <li>
-                <a data-asset="SSolver_{version}_amd64.AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
-                  ><b>.AppImage</b><span>Other distributions</span></a
-                >
-              </li>
-            </ul>
-          </div>
+      <section class="answer wrap">
+        <div class="answer-intro">
+          <h2>Understand first, code second</h2>
+          <p>
+            Every answer follows the same order. Stop reading as soon as you know enough to finish the
+            problem yourself.
+          </p>
+          <p>
+            Reference code is in C++ by default. Switch to Python, Java, Go, Rust or TypeScript to
+            regenerate it.
+          </p>
         </div>
-        <p class="download-note">
-          All packages are 64-bit (x86-64). After installing, choose a model backend in the settings
-          (<span lang="zh-CN">设置</span>), open a problem and press
-          <span class="nowrap">Alt+Shift+S</span>. SSolver tells you about new versions and updates
-          with one click.
-        </p>
+        <div class="outline">
+          <h3>Programming problems</h3>
+          <ol>
+            <li><b>The problem and its key constraints</b>What is asked, the input, output and limits, and anything missing or hard to read in the screenshot.</li>
+            <li><b>Approach</b>Why the algorithm is right, step by step, with common pitfalls and edge cases.</li>
+            <li><b>Complexity</b>Time and space.</li>
+            <li><b>Reference code</b>The most direct solution that fits the limits, with comments on the key steps. One click copies it.</li>
+          </ol>
+          <h3>Multiple choice, true or false, fill-in and concept questions</h3>
+          <ol>
+            <li><b>Answer</b>The conclusion, stated directly.</li>
+            <li><b>Explanation</b>Why it is right, and what is wrong with the other options.</li>
+          </ol>
+        </div>
+      </section>
 
-        <div class="wayland">
-          <div>
-            <h3>Two more steps on Wayland</h3>
-            <p>
-              Wayland does not let programs register global hotkeys. Bind this command in your
-              system’s shortcut settings instead. The full version with your token is at the bottom of
-              SSolver’s settings, ready to copy.
-            </p>
-            <p>
-              You also need a screenshot tool: <code>gnome-screenshot</code> on GNOME,
-              <code>spectacle</code> on KDE, <code>grim</code> on Hyprland and Sway.
-            </p>
+      <section class="models" id="models">
+        <div class="wrap">
+          <h2>Bring your own model</h2>
+          <p class="section-lead">
+            SSolver does not come with a model and has no servers of its own. Connect an API, or use a
+            command-line tool you are already logged in to.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Backend</th>
+                <th scope="col">What you need</th>
+                <th scope="col">Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">OpenAI-compatible API</th>
+                <td data-label="Needs: ">Base URL, model name and API key</td>
+                <td>Works with OpenAI, Gemini, OpenRouter and API proxies. Ollama or vLLM on your own computer needs no key.</td>
+              </tr>
+              <tr>
+                <th scope="row">Claude Code CLI</th>
+                <td data-label="Needs: "><code>claude</code>, logged in</td>
+                <td>Can only read the screenshots. It cannot run commands or change files.</td>
+              </tr>
+              <tr>
+                <th scope="row">Codex CLI</th>
+                <td data-label="Needs: "><code>codex</code>, logged in</td>
+                <td>Reads the screenshots in a read-only sandbox and saves no session.</td>
+              </tr>
+              <tr>
+                <th scope="row">Antigravity CLI</th>
+                <td data-label="Needs: "><code>agy</code>, logged in</td>
+                <td>Uses your account’s Gemini quota.</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="note">The three command-line backends need no API key. Their available models are listed in the settings.</p>
+        </div>
+      </section>
+
+      <section class="download" id="download">
+        <div class="wrap">
+          <h2>Download SSolver <span id="version"></span></h2>
+          <div class="platforms">
+            <div>
+              <h3>Windows 10/11</h3>
+              <ul>
+                <li>
+                  <a data-asset="SSolver_{version}_x64-setup.exe" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>Installer .exe</b><span>Best for most people</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver_{version}_x64_en-US.msi" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>Package .msi</b><span>For Windows Installer</span></a
+                  >
+                </li>
+              </ul>
+            </div>
+            <div>
+              <h3>Linux</h3>
+              <ul>
+                <li>
+                  <a data-asset="SSolver_{version}_amd64.deb" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.deb</b><span>Ubuntu, Debian</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver-{version}-1.x86_64.rpm" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.rpm</b><span>Fedora, openSUSE</span></a
+                  >
+                </li>
+                <li>
+                  <a data-asset="SSolver_{version}_amd64.AppImage" href="https://github.com/fengfansjtu/SSolver/releases/latest"
+                    ><b>.AppImage</b><span>Other distributions</span></a
+                  >
+                </li>
+              </ul>
+            </div>
           </div>
-          <pre tabindex="0" aria-label="Command to solve the screen"><code># Solve the screen
+          <p class="download-note">
+            All packages are 64-bit (x86-64). After installing, choose a model backend in the settings
+            (<span lang="zh-CN">设置</span>), open a problem and press
+            <span class="nowrap">Alt+Shift+S</span>. SSolver tells you about new versions and updates
+            with one click.
+          </p>
+
+          <div class="wayland">
+            <div>
+              <h3>Two more steps on Wayland</h3>
+              <p>
+                Wayland does not let programs register global hotkeys. Bind this command in your
+                system’s shortcut settings instead. The full version with your token is at the bottom of
+                SSolver’s settings, ready to copy.
+              </p>
+              <p>
+                You also need a screenshot tool: <code>gnome-screenshot</code> on GNOME,
+                <code>spectacle</code> on KDE, <code>grim</code> on Hyprland and Sway.
+              </p>
+            </div>
+            <pre tabindex="0" aria-label="Command to solve the screen"><code># Solve the screen
 curl -s "http://127.0.0.1:18765/solve?token=<span>YOUR_TOKEN</span>"</code></pre>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="faq wrap" id="faq">
-      <h2>Questions</h2>
-      <div>
-        <details>
-          <summary>Is the app available in English?</summary>
-          <p>
-            Not yet. The interface and built-in prompts are in Chinese, so answers normally come back
-            in Chinese. To ask for English, enter “Answer in English.” under
-            <span lang="zh-CN">附加 Prompt 指令</span> (extra instructions) in the settings. The
-            <a href="https://github.com/fengfansjtu/SSolver/blob/main/README.en.md">English guide</a>
-            gives the Chinese label of every button it mentions.
-          </p>
-        </details>
-        <details>
-          <summary>Where do my screenshots go?</summary>
-          <p>
-            Only to the model backend you choose in the settings. With Ollama or vLLM on your own
-            computer, they never leave it. Temporary files written along the way are deleted after use.
-          </p>
-        </details>
-        <details>
-          <summary>Is it really free?</summary>
-          <p>
-            Yes, for personal study, research and hobby projects, and for schools, charities, public
-            research organisations and government institutions. Using it in a business, including
-            internally, or building it into a paid product or service requires a commercial license:
-            <a href="https://github.com/fengfansjtu/SSolver/issues/new">open an issue to ask for one</a>.
-            Your model provider may charge you separately.
-          </p>
-        </details>
-        <details>
-          <summary>Does the overlay cover the problem in the screenshot?</summary>
-          <p>
-            No. On Windows the overlay is left out of screenshots and screen recordings by default,
-            which you can turn off in the settings. On Linux it hides for a moment during the capture.
-          </p>
-        </details>
-        <details>
-          <summary>Can I use it in an exam or interview?</summary>
-          <p>
-            Please do not use it in exams, contests or interviews that forbid outside help. SSolver is
-            meant for practice, review and making sense of problems. Models also make mistakes, so
-            check the reference code yourself.
-          </p>
-        </details>
-        <details>
-          <summary>Click-through is on and I cannot click the overlay. What now?</summary>
-          <p>Press Alt+Shift+T again, or turn it off in the tray icon’s right-click menu.</p>
-        </details>
-        <details>
-          <summary>Is there a macOS version?</summary>
-          <p>Not at the moment. There are packages for Windows and Linux only.</p>
-        </details>
-      </div>
-    </section>
+      <section class="faq wrap" id="faq">
+        <h2>Questions</h2>
+        <div>
+          <details>
+            <summary>Is the app available in English?</summary>
+            <p>
+              Not yet. The interface and built-in prompts are in Chinese, so answers normally come back
+              in Chinese. To ask for English, enter “Answer in English.” under
+              <span lang="zh-CN">附加 Prompt 指令</span> (extra instructions) in the settings. The
+              <a href="https://github.com/fengfansjtu/SSolver/blob/main/README.en.md">English guide</a>
+              gives the Chinese label of every button it mentions.
+            </p>
+          </details>
+          <details>
+            <summary>Where do my screenshots go?</summary>
+            <p>
+              Only to the model backend you choose in the settings. With Ollama or vLLM on your own
+              computer, they never leave your machine. Temporary files written along the way are deleted after use.
+            </p>
+          </details>
+          <details>
+            <summary>Is it really free?</summary>
+            <p>
+              Yes, for personal study, research and hobby projects, and for schools, charities, public
+              research organizations and government institutions. Using it in a business, including
+              internally, or building it into a paid product or service requires a commercial license:
+              <a href="https://github.com/fengfansjtu/SSolver/issues/new">open an issue to ask for one</a>.
+              Your model provider may charge you separately.
+            </p>
+          </details>
+          <details>
+            <summary>Does the overlay cover the problem in the screenshot?</summary>
+            <p>
+              No. On Windows the overlay is left out of screenshots and screen recordings by default,
+              which you can turn off in the settings. On Linux it hides for a moment during the capture.
+            </p>
+          </details>
+          <details>
+            <summary>Can I use it in an exam or interview?</summary>
+            <p>
+              Please do not use it in exams, contests or interviews that forbid outside help. SSolver is
+              meant for practice, review and making sense of problems. Models also make mistakes, so
+              check the reference code yourself.
+            </p>
+          </details>
+          <details>
+            <summary>Click-through is on and I cannot click the overlay. What now?</summary>
+            <p>Press Alt+Shift+T again, or turn it off in the tray icon’s right-click menu.</p>
+          </details>
+          <details>
+            <summary>Is there a macOS version?</summary>
+            <p>Not at the moment. There are packages for Windows and Linux only.</p>
+          </details>
+        </div>
+      </section>
+    </main>
 
     <footer>
       <div class="wrap">

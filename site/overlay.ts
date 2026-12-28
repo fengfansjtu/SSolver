@@ -37,7 +37,7 @@ let config: AppConfig = {
   http_port: 18765,
   extra_instruction: locale === "en" ? "Answer in English." : "",
   always_on_top: true,
-  // On a phone the overlay covers the whole problem, whose text would only shine through.
+  // On a phone the overlay always lies on the text of the problem, which would shine through.
   window_opacity: window.innerWidth < 440 ? 1 : 0.94,
   click_through: false,
   http_token: "demo",

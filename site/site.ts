@@ -20,6 +20,8 @@ const screenEl = byId("screen");
 const problem = byId("problem");
 const frame = byId<HTMLIFrameElement>("overlay");
 const shutter = byId("shutter");
+/** The same width as in site.css. */
+const stacked = window.matchMedia("(max-width: 820px)");
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 // --- Demo ---------------------------------------------------------------------------------------
@@ -101,7 +103,8 @@ window.demoHost = {
     overlay = controls;
     void playOnce();
   },
-  maxHeight: () => screenEl.clientHeight - MENUBAR - 2 * MARGIN,
+  // Where the overlay lies on top of the problem, the beginning of the problem stays visible.
+  maxHeight: () => screenEl.clientHeight - (stacked.matches ? 250 : MENUBAR + 2 * MARGIN),
   setHeight(height) {
     frame.style.height = `${Math.min(height, this.maxHeight())}px`;
     if (frame.style.top) place(frame.offsetLeft, frame.offsetTop);
@@ -182,8 +185,17 @@ frame.hidden = false;
 
 const onWindows = /Windows/.test(navigator.userAgent);
 const onLinux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+/** Ending of the package that the main button downloads; null where SSolver does not run. Few
+ *  browsers name the Linux distribution, and most desktops are based on Debian. */
+const mainPackage = onWindows
+  ? "-setup.exe"
+  : onLinux
+    ? /Fedora|SUSE|Red Hat/i.test(navigator.userAgent)
+      ? ".rpm"
+      : ".deb"
+    : null;
 if (onWindows) byId("cta").textContent = TEXT.windows;
-if (onLinux) byId("cta").textContent = TEXT.linux;
+if (onLinux) byId("cta").textContent = `${TEXT.linux} ${mainPackage}`;
 
 interface Release {
   tag_name: string;
@@ -216,8 +228,7 @@ async function linkLatestRelease() {
       const size = asset.size / 1e6;
       link.querySelector("span")!.append(`${TEXT.comma}${size.toFixed(size < 10 ? 1 : 0)} MB`);
     }
-    // Linux has several packages to choose from, so there the button opens the release page.
-    if (onWindows && name.endsWith("-setup.exe")) byId<HTMLAnchorElement>("cta").href = link.href;
+    if (mainPackage && name.endsWith(mainPackage)) byId<HTMLAnchorElement>("cta").href = link.href;
   }
 }
 

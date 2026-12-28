@@ -18,10 +18,12 @@ int main() {
     int best = 0;
     for (int l = 0, r = 0; r < n; ++r) {
         ++cnt[a[r]];
+        // @shrink
         while ((int)cnt.size() > k) {
             if (--cnt[a[l]] == 0) cnt.erase(a[l]);
             ++l;
         }
+        // @valid
         best = max(best, r - l + 1);
     }
     cout << best << '\\n';
@@ -38,11 +40,13 @@ cnt = defaultdict(int)
 best = l = 0
 for r, x in enumerate(a):
     cnt[x] += 1
+    # @shrink
     while len(cnt) > k:
         cnt[a[l]] -= 1
         if cnt[a[l]] == 0:
             del cnt[a[l]]
         l += 1
+    # @valid
     best = max(best, r - l + 1)
 print(best)`,
   },
@@ -61,10 +65,11 @@ public class Main {
         int best = 0;
         for (int l = 0, r = 0; r < n; r++) {
             cnt.merge(a[r], 1, Integer::sum);
+            // @shrink
             while (cnt.size() > k) {
-                // 计数减到 0 时，这个编号会被移出表
                 cnt.computeIfPresent(a[l++], (x, c) -> c == 1 ? null : c - 1);
             }
+            // @valid
             best = Math.max(best, r - l + 1);
         }
         System.out.println(best);
@@ -94,6 +99,7 @@ func main() {
 	best, l := 0, 0
 	for r, x := range a {
 		cnt[x]++
+		// @shrink
 		for len(cnt) > k {
 			cnt[a[l]]--
 			if cnt[a[l]] == 0 {
@@ -101,6 +107,7 @@ func main() {
 			}
 			l++
 		}
+		// @valid
 		best = max(best, r-l+1)
 	}
 	fmt.Println(best)
@@ -121,12 +128,14 @@ fn main() {
     let (mut l, mut best) = (0, 0);
     for r in 0..a.len() {
         *cnt.entry(a[r]).or_insert(0) += 1;
+        // @shrink
         while cnt.len() > k {
             let c = cnt.get_mut(&a[l]).unwrap();
             *c -= 1;
             if *c == 0 { cnt.remove(&a[l]); }
             l += 1;
         }
+        // @valid
         best = best.max(r - l + 1);
     }
     println!("{best}");
@@ -142,21 +151,25 @@ const cnt = new Map<number, number>();
 let best = 0;
 for (let l = 0, r = 0; r < a.length; r++) {
   cnt.set(a[r], (cnt.get(a[r]) ?? 0) + 1);
+  // @shrink
   while (cnt.size > k) {
     const left = cnt.get(a[l])! - 1;
     if (left === 0) cnt.delete(a[l]);
     else cnt.set(a[l], left);
     l++;
   }
+  // @valid
   best = Math.max(best, r - l + 1);
 }
 console.log(best);`,
   },
 };
 
-/** Comments in the code above, for the English answers. */
-const COMMENT_ZH = "计数减到 0 时，这个编号会被移出表";
-const COMMENT_EN = "A count that reaches 0 is removed from the map";
+/** What the comments in the code above stand for. */
+const COMMENTS: Record<Locale, Record<string, string>> = {
+  zh: { "@shrink": "超过 k 种编号，左边界右移", "@valid": "此时 [l, r] 合法，更新答案" },
+  en: { "@shrink": "More than k IDs: move the left end", "@valid": "[l, r] is valid now" },
+};
 
 const FIRST_SCREEN_ZH = `- 给定 \`n\` 个读数，求**最长的连续区段**
 - 区段内不同的编号不能超过 \`k\` 种
@@ -210,7 +223,7 @@ ${shots > 1 ? BOTH_SCREENS_EN : FIRST_SCREEN_EN}
 /** The answer to the problem on the page, of which `shots` screens have been captured. */
 export function solution(shots: number, language: string, locale: Locale): string {
   const { fence, source } = CODE[language] ?? CODE["C++"];
-  const code = locale === "en" ? source.replace(COMMENT_ZH, COMMENT_EN) : source;
+  const code = source.replace(/@\w+/g, (name) => COMMENTS[locale][name]);
   return `${EXPLANATION[locale](shots, language)}
 \`\`\`${fence}
 ${code}
