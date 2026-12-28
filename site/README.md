@@ -7,5 +7,5 @@ npm run site:dev      # 本地预览
 npm run site:build    # 类型检查并输出到 dist-site/，可部署到任意静态托管（根目录或子路径均可）
 ```
 
-- 下载区的版本号、文件大小和直链在浏览器里读取 GitHub 最新 Release；读取失败时，链接指向 Release 页面。
+- 下载链接直达 GitHub 最新 Release 的文件，版本号和文件大小在浏览器里通过 GitHub API 读取。API 被限流时改问网站服务器的 `/latest-release`，它应返回 `https://github.com/fengfansjtu/SSolver/releases/latest` 跳转到的地址（纯文本）；两者都失败时，链接打开 Release 页面。安装包的文件名写在两个页面的 `data-asset` 里，改了命名要同步。
 - 标题和键帽用的 `display.woff2` 只包含页面上出现的字。改了标题后运行 `python3 site/subset-font.py` 重新生成（需要 Noto Sans CJK、fonttools 和 brotli）。字体是 Noto Sans CJK SC Black，按 [SIL OFL 1.1](OFL.txt) 授权。

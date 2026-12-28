@@ -1,6 +1,7 @@
 import { FOLLOW_UP, type Locale } from "./answers";
 import type { DemoOverlay } from "./bridge";
 
+const RELEASES = "https://github.com/fengfansjtu/SSolver/releases";
 const RELEASE_API = "https://api.github.com/repos/fengfansjtu/SSolver/releases/latest";
 const locale: Locale = document.documentElement.lang === "en" ? "en" : "zh";
 const TEXT = {
@@ -179,32 +180,45 @@ frame.hidden = false;
 
 // --- Downloads ----------------------------------------------------------------------------------
 
-interface Release {
-  tag_name: string;
-  assets: { name: string; size: number; browser_download_url: string }[];
-}
-
-/** Points the links at the files themselves. Until then, or if this fails, they open the page of
- *  the latest release. */
-async function linkLatestRelease() {
-  const response = await fetch(RELEASE_API);
-  if (!response.ok) return;
-  const release: Release = await response.json();
-  byId("version").textContent = release.tag_name;
-  for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-asset]")) {
-    const asset = release.assets.find((a) => a.name.endsWith(link.dataset.asset!));
-    if (!asset) continue;
-    link.href = asset.browser_download_url;
-    const size = asset.size / 1e6;
-    link.querySelector("span")!.append(`${TEXT.comma}${size.toFixed(size < 10 ? 1 : 0)} MB`);
-    if (link.dataset.asset === "-setup.exe" && onWindows) byId<HTMLAnchorElement>("cta").href = link.href;
-  }
-}
-
 const onWindows = /Windows/.test(navigator.userAgent);
 const onLinux = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
-// Linux has several packages to choose from, so there the button leads to the list.
 if (onWindows) byId("cta").textContent = TEXT.windows;
 if (onLinux) byId("cta").textContent = TEXT.linux;
+
+interface Release {
+  tag_name: string;
+  assets: { name: string; size: number }[];
+}
+
+/** GitHub's API allows few requests per IP address, which people behind a proxy often share. Then
+ *  the web server says which release is the latest, only without the file sizes. */
+async function latestRelease(): Promise<Release | null> {
+  const fromApi = await fetch(RELEASE_API).catch(() => null);
+  if (fromApi?.ok) return fromApi.json();
+  const fromServer = await fetch("/latest-release");
+  const tag = fromServer.ok && (await fromServer.text()).match(/\/releases\/tag\/(v[\w.-]+)$/);
+  return tag ? { tag_name: tag[1], assets: [] } : null;
+}
+
+/** Points the links at the files of the latest release. Until then, or if this fails, they open its
+ *  page. */
+async function linkLatestRelease() {
+  const release = await latestRelease();
+  if (!release) return;
+  const { tag_name: tag, assets } = release;
+  byId("version").textContent = tag;
+  for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-asset]")) {
+    const name = link.dataset.asset!.replace("{version}", tag.slice(1));
+    const asset = assets.find((a) => a.name === name);
+    if (assets.length && !asset) continue;
+    link.href = `${RELEASES}/download/${tag}/${name}`;
+    if (asset) {
+      const size = asset.size / 1e6;
+      link.querySelector("span")!.append(`${TEXT.comma}${size.toFixed(size < 10 ? 1 : 0)} MB`);
+    }
+    // Linux has several packages to choose from, so there the button opens the release page.
+    if (onWindows && name.endsWith("-setup.exe")) byId<HTMLAnchorElement>("cta").href = link.href;
+  }
+}
 
 linkLatestRelease().catch(() => {});
