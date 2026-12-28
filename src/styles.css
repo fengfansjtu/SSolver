@@ -614,6 +614,22 @@ kbd {
   font-style: italic;
 }
 
+/* Inline and display math (KaTeX) */
+.markdown-body {
+  overflow-x: auto;
+}
+
+.markdown-body .katex {
+  font-size: 1.08em;
+}
+
+.markdown-body .katex-display {
+  margin: 8px 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
 .reasoning-block {
   margin: 0 0 10px 0;
   border: 1px dashed var(--border);

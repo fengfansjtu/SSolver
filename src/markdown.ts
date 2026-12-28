@@ -1,6 +1,13 @@
+import katex from "katex";
 import { MESSAGES, type Messages } from "./i18n.ts";
 import type { UiLanguage } from "./types";
-import { Marked, type RendererObject, type Tokens } from "marked";
+import {
+  Marked,
+  Tokenizer,
+  type RendererObject,
+  type TokenizerAndRendererExtension,
+  type Tokens,
+} from "marked";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import c from "highlight.js/lib/languages/c";
@@ -109,9 +116,217 @@ const createRenderer = (t: Messages): RendererObject => ({
   },
 });
 
+interface MathToken extends Tokens.Generic {
+  type: "blockMath" | "inlineMath";
+  raw: string;
+  text: string;
+  displayMode: boolean;
+}
+
+/** Cap formula length and forbid TeX macro definitions so untrusted output cannot stall the UI
+ *  via quadratic macro expansion (`\def\a{...}\a\a...`) or deep recursion (`RangeError`). */
+const MAX_MATH_LENGTH = 2000;
+const MACRO_DEF_RE = /\\(?:[gex]?def|let|futurelet|(?:re|provide)?newcommand)(?![A-Za-z])/;
+/** Rejects closing `$` when followed by digits, `$`, `_`, or ASCII identifiers (e.g. `$5，复杂度为$O(n)$`,
+ *  `$HOME/bin:$PATH`, `$FOO,$BAR`), while allowing English suffixes such as `$k$th` or `$O(n)$s`. */
+const FORBIDDEN_AFTER_DOLLAR = /^(?:\d|\$|(?!(?:st|nd|rd|th|s)\b)[A-Za-z_])/;
+
+const KATEX_OPTIONS = {
+  // Model output is untrusted (prompt injection), so disallow \href, \url, \includegraphics and \html*.
+  trust: false,
+  strict: "ignore" as const,
+  throwOnError: false,
+  maxSize: 20,
+  maxExpand: 1000,
+  errorColor: "var(--text-muted)",
+};
+
+function renderMath(tex: string, displayMode: boolean, raw: string): string {
+  if (tex.length > MAX_MATH_LENGTH || MACRO_DEF_RE.test(tex)) {
+    return displayMode ? `<p>${escapeHtml(raw.trim())}</p>` : escapeHtml(raw);
+  }
+  try {
+    return katex.renderToString(tex, { ...KATEX_OPTIONS, displayMode });
+  } catch {
+    return displayMode ? `<p>${escapeHtml(raw.trim())}</p>` : escapeHtml(raw);
+  }
+}
+
+function isEscaped(src: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && src[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+/** Finds the first unescaped `close` delimiter from `from`, refusing to cross blank lines or code fences. */
+function findClosingDelimiter(src: string, from: number, close: string): number {
+  for (let i = from; i <= src.length - close.length; i++) {
+    if (src[i] === "\n") {
+      if (src[i + 1] === "\n") return -1;
+      if (/^[ \t]*(?:`{3,}|~{3,})/.test(src.slice(i + 1))) return -1;
+    }
+    if (src.startsWith(close, i) && !isEscaped(src, i)) return i;
+  }
+  return -1;
+}
+
+function tokenizeBlockMathDelimiter(src: string, openRe: RegExp, close: string): MathToken | undefined {
+  const open = openRe.exec(src);
+  if (!open) return undefined;
+  const openEnd = open[0].length;
+  const closeIdx = findClosingDelimiter(src, openEnd, close);
+  if (closeIdx === -1) return undefined;
+  const trailing = /^[ \t]*(?:\n|$)/.exec(src.slice(closeIdx + close.length));
+  if (!trailing) return undefined;
+  const body = src.slice(openEnd, closeIdx).trim();
+  if (!body) return undefined;
+  return {
+    type: "blockMath",
+    raw: src.slice(0, closeIdx + close.length + trailing[0].length),
+    text: body,
+    displayMode: true,
+  };
+}
+
+const blockMathExtension: TokenizerAndRendererExtension = {
+  name: "blockMath",
+  level: "block",
+  start(src: string) {
+    return src.match(/^[ ]{0,3}(?:\$\$|\\\[)/m)?.index;
+  },
+  tokenizer(src: string) {
+    return (
+      tokenizeBlockMathDelimiter(src, /^[ ]{0,3}\$\$/, "$$") ??
+      tokenizeBlockMathDelimiter(src, /^[ ]{0,3}\\\[/, "\\]")
+    );
+  },
+  renderer(token) {
+    const math = token as MathToken;
+    return `${renderMath(math.text, true, math.raw)}\n`;
+  },
+};
+
+function tokenizeDelimitedInlineMath(
+  src: string,
+  open: string,
+  close: string,
+  displayMode: boolean,
+): MathToken | undefined {
+  if (!src.startsWith(open)) return undefined;
+  const closeIdx = findClosingDelimiter(src, open.length, close);
+  if (closeIdx === -1) return undefined;
+  const body = src.slice(open.length, closeIdx).trim();
+  if (!body || body.includes("`")) return undefined;
+  return {
+    type: "inlineMath",
+    raw: src.slice(0, closeIdx + close.length),
+    text: body,
+    displayMode,
+  };
+}
+
+function matchInlineMath(src: string, prevChar: string): MathToken | undefined {
+  const delimited =
+    tokenizeDelimitedInlineMath(src, "$$", "$$", true) ??
+    tokenizeDelimitedInlineMath(src, "\\[", "\\]", true) ??
+    tokenizeDelimitedInlineMath(src, "\\(", "\\)", false);
+  if (delimited) return delimited;
+
+  // Single-dollar inline math: reject leading/trailing space, newlines, backticks, trailing currency
+  // (`100$`), and currency/env-var pairs (`$5 ... $O(n)$`, `$HOME:$PATH`, `$FOO,$BAR`).
+  if (src[0] !== "$" || src[1] === "$" || src.length < 3) return undefined;
+  if (/\d/.test(prevChar) || /[\s`]/.test(src[1])) return undefined;
+  for (let i = 1; i < src.length; i++) {
+    if (src[i] === "\n" || src[i] === "`") return undefined;
+    if (src[i] === "$" && !isEscaped(src, i)) {
+      if (/\s/.test(src[i - 1])) return undefined;
+      if (FORBIDDEN_AFTER_DOLLAR.test(src.slice(i + 1))) return undefined;
+      return {
+        type: "inlineMath",
+        raw: src.slice(0, i + 1),
+        text: src.slice(1, i),
+        displayMode: false,
+      };
+    }
+  }
+  return undefined;
+}
+
+/** Replaces inline math spans in `maskedSrc` with equal-length placeholders so `emStrong` does not
+ *  pair `*`/`_` inside a formula with outer text (e.g. `n*m 的矩阵，复杂度 $O(n*m)$` or `*$a^*$*`).
+ *  Scans `src` because marked has already masked `\(`/`\[` escapes inside `maskedSrc`. */
+function maskMath(src: string, maskedSrc: string): string {
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] === "`") {
+      let ticks = 1;
+      while (src[i + ticks] === "`") ticks++;
+      const close = src.indexOf("`".repeat(ticks), i + ticks);
+      if (close !== -1) {
+        let end = close + ticks;
+        while (src[end] === "`") end++;
+        if (end - close === ticks) {
+          i = end;
+          continue;
+        }
+      }
+      i += ticks;
+      continue;
+    }
+    if (
+      src[i] === "\\" &&
+      i + 1 < src.length &&
+      !src.startsWith("\\(", i) &&
+      !src.startsWith("\\[", i)
+    ) {
+      i += 2;
+      continue;
+    }
+    const prevChar = i > 0 ? src[i - 1] : "";
+    const math = matchInlineMath(src.slice(i), prevChar);
+    if (math) {
+      out += maskedSrc.slice(cursor, i) + "a".repeat(math.raw.length);
+      i += math.raw.length;
+      cursor = i;
+      continue;
+    }
+    i++;
+  }
+  return out + maskedSrc.slice(cursor);
+}
+
+const inlineMathExtension: TokenizerAndRendererExtension = {
+  name: "inlineMath",
+  level: "inline",
+  start(src: string) {
+    return src.match(/\$|\\[\(\[]/)?.index;
+  },
+  tokenizer(src: string, tokens) {
+    const prev = tokens[tokens.length - 1];
+    const prevChar = prev?.raw ? prev.raw.slice(-1) : "";
+    return matchInlineMath(src, prevChar);
+  },
+  renderer(token) {
+    const math = token as MathToken;
+    return renderMath(math.text, math.displayMode, math.raw);
+  },
+};
+
 function createMarked(language: UiLanguage): Marked {
   const marked = new Marked({ gfm: true, breaks: true });
-  marked.use({ renderer: createRenderer(MESSAGES[language]) });
+  marked.use({
+    renderer: createRenderer(MESSAGES[language]),
+    tokenizer: {
+      emStrong(src, maskedSrc, prevChar) {
+        if (src[0] !== "*" && src[0] !== "_") return undefined;
+        const tail = maskedSrc.slice(maskedSrc.length - src.length);
+        return Tokenizer.prototype.emStrong.call(this, src, maskMath(src, tail), prevChar);
+      },
+    },
+    extensions: [blockMathExtension, inlineMathExtension],
+  });
   return marked;
 }
 
@@ -150,21 +365,25 @@ export function renderMarkdown(
 ): string {
   if (!markdownText) return "";
   const marked = MARKED[uiLanguage];
-  if (streaming) {
-    const split = splitTrailingUnclosedFence(markdownText);
-    if (split) {
-      const prefixHtml = split.prefix ? (marked.parse(split.prefix) as string) : "";
-      const displayLang = split.openLang || "text";
-      const escapedBody = escapeHtml(split.openBody);
-      return `${prefixHtml}
-        <div class="code-block">
-          <div class="code-header">
-            <span class="code-lang">${escapeHtml(displayLang)}</span>
+  try {
+    if (streaming) {
+      const split = splitTrailingUnclosedFence(markdownText);
+      if (split) {
+        const prefixHtml = split.prefix ? (marked.parse(split.prefix) as string) : "";
+        const displayLang = split.openLang || "text";
+        const escapedBody = escapeHtml(split.openBody);
+        return `${prefixHtml}
+          <div class="code-block">
+            <div class="code-header">
+              <span class="code-lang">${escapeHtml(displayLang)}</span>
+            </div>
+            <pre><code class="hljs">${escapedBody}</code></pre>
           </div>
-          <pre><code class="hljs">${escapedBody}</code></pre>
-        </div>
-      `;
+        `;
+      }
     }
+    return marked.parse(markdownText) as string;
+  } catch {
+    return `<p>${escapeHtml(markdownText).replace(/\n/g, "<br>")}</p>`;
   }
-  return marked.parse(markdownText) as string;
 }

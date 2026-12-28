@@ -54,3 +54,126 @@ test("labels are in the language of the interface", () => {
   assert.match(render(text, "zh"), />复制代码<[^]*\[图片: a&lt;b\]/);
   assert.match(render(text, "en"), />Copy code<[^]*\[Image: a&lt;b\]/);
 });
+
+test("inline and display LaTeX formulas render with KaTeX", () => {
+  const sample = [
+    "4. 此时 $[l, r]$ 是以 $r$ 结尾的最长合法区间，用 `r - l + 1` 更新答案 `best`。",
+    "- **$k = 0$ 的情况**：使 $l = r + 1$，由于 $0 \\le a_i \\le 10^6$，空间 $O(\\min(n, k))$。",
+    "- 多个下划线不被当成斜体：$a_i + b_j = c_k$，中文：$\\text{长度} = r - l + 1$。",
+    "- 括号写法：\\(O(n \\log n)\\) 与行内块公式 $$x^2 + y^2$$。",
+    "",
+    "$$",
+    "dp[i] = \\max(dp[i-1], dp[i-2] + a_i)",
+    "$$",
+    "",
+    "\\[",
+    "\\sum_{i=1}^{n} a_i",
+    "\\]",
+  ].join("\n");
+  const html = renderMarkdown(sample);
+  assert.ok(html.includes('class="katex"'), html);
+  assert.ok(html.includes('class="katex-display"'), html);
+  // None of the LaTeX delimiters or raw commands should leak outside <annotation>.
+  const visible = html.replace(/<annotation[^>]*>[\s\S]*?<\/annotation>/g, "");
+  assert.ok(!visible.includes("$[l, r]$"), visible);
+  assert.ok(!visible.includes("\\le"), visible);
+  assert.ok(!visible.includes("\\min"), visible);
+  assert.ok(!visible.includes("\\log"), visible);
+  assert.ok(!visible.includes("\\sum"), visible);
+  assert.ok(!visible.includes("<em>"), visible);
+  assert.match(html, /<strong><span class="katex">/);
+});
+
+test("code, currency and escaped dollars are not treated as math", () => {
+  assert.ok(!renderMarkdown("It costs $10 and $20, or $10-$20.").includes("katex"));
+  assert.ok(!renderMarkdown("Price: \\$5 and \\$10.").includes("katex"));
+  assert.ok(!renderMarkdown("Inline code `$x + y$` and `$a_i$`.").includes("katex"));
+  assert.ok(!renderMarkdown("```bash\necho $HOME $PATH\n```").includes("katex"));
+  assert.ok(!renderMarkdown("The $HOME variable and `echo $PATH`").includes("katex"));
+  assert.ok(!renderMarkdown("花费100$，另一个花费200$。").includes("katex"));
+  assert.ok(!renderMarkdown("$HOME/bin:$PATH").includes("katex"));
+  assert.ok(!renderMarkdown("$FOO,$BAR").includes("katex"));
+
+  for (const [input, kept, expectedTex] of [
+    ["Costs $10, and complexity is $O(n)$.", "$10", "O(n)"],
+    ["花费$5，复杂度为$O(n)$", "$5", "O(n)"],
+    ["共$100，其中$n$是数量", "$100", "n"],
+  ]) {
+    const html = renderMarkdown(input);
+    assert.ok(html.includes(kept), `${input} => ${html}`);
+    assert.ok(html.includes(`>${expectedTex}</annotation>`), `${input} => ${html}`);
+  }
+
+  for (const input of ["长度$n$个", "$O(1)$/$O(n)$", "the $k$th item"]) {
+    const html = renderMarkdown(input);
+    assert.ok(html.includes('class="katex"'), `${input} => ${html}`);
+  }
+});
+
+test("asterisks outside math do not pair with asterisks inside math", () => {
+  const matrix = renderMarkdown("n*m 的矩阵，复杂度 $O(n*m)$");
+  assert.ok(!matrix.includes("<em>"), matrix);
+  assert.ok(matrix.includes(">O(n*m)</annotation>"), matrix);
+
+  const paren = renderMarkdown("n*m 的矩阵，复杂度 \\(O(n*m)\\)");
+  assert.ok(!paren.includes("<em>"), paren);
+  assert.ok(paren.includes(">O(n*m)</annotation>"), paren);
+
+  const italicMath = renderMarkdown("*$a^*$*");
+  assert.match(italicMath, /<em><span class="katex">/);
+  assert.ok(italicMath.includes(">a^*</annotation>"), italicMath);
+
+  // Long prefix & surrogate-pair emoji before `*` + math must align maskedSrc tail with src.
+  for (const input of [
+    "🚀 n*m 的矩阵 $O(n*m)$",
+    "前面有很多很多中文说明，然后 n*m 的矩阵，复杂度 $O(n*m)$",
+    "前面有很多很多中文说明，然后 n*m 的矩阵，复杂度 \\(O(n*m)\\)",
+  ]) {
+    const html = renderMarkdown(input);
+    assert.ok(!html.includes("<em>"), `${input} => ${html}`);
+    assert.ok(html.includes(">O(n*m)</annotation>"), `${input} => ${html}`);
+  }
+});
+
+test("unclosed streaming math and adversarial LaTeX stay safe", () => {
+  const partial = renderMarkdown("时间复杂度 $O(\\min(n, ", true);
+  assert.ok(!partial.includes("katex"), partial);
+  assert.ok(partial.includes("$O(\\min(n, "), partial);
+
+  for (const fence of ["```", "~~~"]) {
+    const unclosedBlock = renderMarkdown(`$$\nx = 1\n\n${fence}bash\necho $$\n${fence}`, true);
+    assert.ok(!unclosedBlock.includes("katex"), unclosedBlock);
+    assert.ok(unclosedBlock.includes("language-bash") && unclosedBlock.includes("$$</code>"), unclosedBlock);
+  }
+
+  const hostile = renderMarkdown(
+    "$\\href{javascript:alert(1)}{click}$ $\\url{https://evil.test}$ $\\includegraphics{https://evil.test/x.png}$",
+  );
+  assert.ok(!/<a[\s>]/i.test(hostile), hostile);
+  assert.ok(!/href=/i.test(hostile), hostile);
+  assert.ok(!/<img/i.test(hostile), hostile);
+
+  // Macro definitions and oversized formulas fall back to escaped raw text instead of stalling.
+  const start = performance.now();
+  const macroBomb = renderMarkdown(`$\\def\\a{${"x".repeat(500)}}${"\\a".repeat(300)}$`);
+  assert.ok(performance.now() - start < 200, "macro bomb took too long");
+  assert.ok(!macroBomb.includes("katex"), macroBomb);
+  assert.ok(macroBomb.includes("\\def\\a"), macroBomb);
+
+  const newCmd = renderMarkdown("$$\\newcommand{\\x}{1}\\x$$");
+  assert.ok(!newCmd.includes("katex"), newCmd);
+
+  const tooLong = renderMarkdown(`$${"x+".repeat(1005)}1$$`);
+  assert.ok(!tooLong.includes("katex"), tooLong);
+
+  // Deeply nested math or markdown must never throw out of renderMarkdown.
+  for (const deep of [
+    `$${"{".repeat(5000)}${"}".repeat(5000)}$`,
+    `$${"\\sqrt{".repeat(1000)}x${"}".repeat(1000)}$`,
+    `$${"\\frac{1}{".repeat(1000)}x${"}".repeat(1000)}$`,
+    `${"> ".repeat(5000)}hello`,
+  ]) {
+    const out = renderMarkdown(deep);
+    assert.ok(out.length > 0);
+  }
+});
